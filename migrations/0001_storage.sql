@@ -1,0 +1,74 @@
+CREATE TABLE users (
+    id uuid PRIMARY KEY,
+    username text UNIQUE NOT NULL,
+    password_hash text NOT NULL
+);
+
+CREATE TABLE sessions (
+    token_hash bytea PRIMARY KEY,
+    user_id uuid NOT NULL REFERENCES users ON DELETE CASCADE,
+    expires_at timestamptz NOT NULL DEFAULT now() + interval '30 days'
+);
+CREATE INDEX sessions_expiry ON sessions(expires_at);
+
+CREATE TABLE nodes (
+    id uuid PRIMARY KEY,
+    owner_id uuid NOT NULL REFERENCES users,
+    parent_id uuid,
+    name text NOT NULL CHECK (octet_length(name) BETWEEN 1 AND 255),
+    kind text NOT NULL CHECK (kind IN ('file', 'folder')),
+    size bigint CHECK (size >= 0),
+    complete boolean NOT NULL,
+    created_at timestamptz NOT NULL DEFAULT now(),
+    index_method text CHECK (index_method IN ('text', 'ocr')),
+    index_status text NOT NULL DEFAULT 'disabled'
+        CHECK (index_status IN ('disabled', 'pending', 'queued', 'processing', 'ready', 'failed')),
+    index_version uuid,
+    index_started_at timestamptz,
+    index_error text,
+    CHECK ((kind = 'file') = (size IS NOT NULL)),
+    CHECK (kind = 'file' OR (complete AND index_method IS NULL)),
+    CHECK (index_status = 'disabled' OR index_method IS NOT NULL),
+    UNIQUE (owner_id, id),
+    FOREIGN KEY (owner_id, parent_id) REFERENCES nodes(owner_id, id),
+    UNIQUE NULLS NOT DISTINCT (owner_id, parent_id, name)
+);
+CREATE INDEX nodes_parent ON nodes(parent_id);
+CREATE INDEX nodes_work ON nodes(created_at) WHERE index_status IN ('queued', 'processing');
+
+CREATE TABLE shares (
+    user_id uuid NOT NULL REFERENCES users ON DELETE CASCADE,
+    node_id uuid NOT NULL REFERENCES nodes ON DELETE CASCADE,
+    PRIMARY KEY (user_id, node_id)
+);
+CREATE INDEX shares_node ON shares(node_id);
+
+-- Qdrant knows vectors and opaque IDs, not text or permissions. Resolve scored
+-- IDs through this table and visible_nodes in the same PostgreSQL snapshot.
+CREATE TABLE file_chunks (
+    id uuid PRIMARY KEY,
+    file_id uuid NOT NULL REFERENCES nodes ON DELETE CASCADE,
+    version uuid NOT NULL,
+    content text NOT NULL
+);
+CREATE INDEX file_chunks_file ON file_chunks(file_id);
+
+-- Derive inherited grants from the current tree. Moves and revocations require
+-- neither fan-out writes nor edits to long-lived vector payloads.
+CREATE FUNCTION visible_nodes(viewer uuid) RETURNS SETOF nodes
+LANGUAGE sql STABLE AS $$
+    WITH RECURSIVE shared(id) AS (
+        SELECT node_id FROM shares WHERE user_id = viewer
+        UNION
+        SELECT n.id FROM nodes n JOIN shared s ON n.parent_id = s.id WHERE n.complete
+    )
+    SELECT n.* FROM nodes n
+    WHERE n.owner_id = viewer OR (n.complete AND n.id IN (SELECT id FROM shared))
+$$;
+
+-- Removing a node revokes access immediately, even when disk/Qdrant is offline.
+CREATE TABLE purge_queue (
+    file_id uuid PRIMARY KEY,
+    vectors boolean NOT NULL,
+    retry_at timestamptz NOT NULL DEFAULT now()
+);

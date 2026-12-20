@@ -1,0 +1,281 @@
+mod models;
+mod sharing;
+mod transfer;
+
+use axum::{
+    Json, Router,
+    extract::{Path, Query, State},
+    http::StatusCode,
+    routing::{delete, get, post},
+};
+use serde::Deserialize;
+use serde_json::{Value, json};
+use sqlx::PgConnection;
+use uuid::Uuid;
+
+use crate::{
+    auth::User,
+    error::{Result, ServiceError as Error},
+    extract,
+    state::Shared,
+};
+use models::{Edit, NewFile, NewFolder, Node, validate_index, validate_name, visible};
+
+pub fn routes() -> Router<Shared> {
+    Router::new()
+        .route("/folders", post(create_folder))
+        .route("/files", post(create_file))
+        .route("/files/index-method", get(index_method))
+        .route(
+            "/files/{id}/content",
+            get(transfer::download)
+                .head(transfer::head)
+                .patch(transfer::patch),
+        )
+        .route("/files/{id}/index", post(queue_index))
+        .route("/nodes", get(list))
+        .route("/nodes/{id}", get(details).patch(edit).delete(remove))
+        .route(
+            "/nodes/{id}/shares",
+            get(sharing::list).post(sharing::grant),
+        )
+        .route("/nodes/{id}/shares/{user_id}", delete(sharing::revoke))
+}
+
+#[derive(Deserialize)]
+struct Suggestion {
+    name: String,
+}
+
+async fn index_method(_user: User, Query(query): Query<Suggestion>) -> Json<Value> {
+    Json(json!({"index_method": extract::method(&query.name)}))
+}
+
+#[derive(Deserialize)]
+struct Listing {
+    parent_id: Option<Uuid>,
+}
+
+async fn list(
+    State(state): State<Shared>,
+    user: User,
+    Query(query): Query<Listing>,
+) -> Result<Json<Vec<Node>>> {
+    let rows = if let Some(parent) = query.parent_id {
+        let folder = visible(&state.pool, user.id, parent).await?;
+        if folder.kind != "folder" {
+            return Err(Error::NotFound);
+        }
+        sqlx::query_as("SELECT * FROM visible_nodes($1) WHERE parent_id = $2 ORDER BY name")
+            .bind(user.id)
+            .bind(parent)
+            .fetch_all(&state.pool)
+            .await?
+    } else {
+        sqlx::query_as(
+            "SELECT * FROM visible_nodes($1) WHERE (owner_id = $1 AND parent_id IS NULL)
+            OR id IN (SELECT node_id FROM shares WHERE user_id = $1) ORDER BY name, id",
+        )
+        .bind(user.id)
+        .fetch_all(&state.pool)
+        .await?
+    };
+    Ok(Json(rows))
+}
+
+async fn details(
+    State(state): State<Shared>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> Result<Json<Node>> {
+    Ok(Json(visible(&state.pool, user.id, id).await?))
+}
+
+async fn check_parent(db: &mut PgConnection, owner: Uuid, parent: Option<Uuid>) -> Result<()> {
+    if let Some(id) = parent {
+        sqlx::query("SELECT id FROM nodes WHERE id = $1 AND owner_id = $2 AND kind = 'folder' FOR KEY SHARE")
+            .bind(id).bind(owner).fetch_optional(db).await?.ok_or(Error::NotFound)?;
+    }
+    Ok(())
+}
+
+async fn create_folder(
+    State(state): State<Shared>,
+    user: User,
+    Json(input): Json<NewFolder>,
+) -> Result<(StatusCode, Json<Node>)> {
+    validate_name(&input.name)?;
+    let mut tx = state.pool.begin().await?;
+    check_parent(&mut tx, user.id, input.parent_id).await?;
+    let folder = sqlx::query_as(
+        "INSERT INTO nodes(id, owner_id, parent_id, name, kind, complete)
+        VALUES ($1, $2, $3, $4, 'folder', true) RETURNING *",
+    )
+    .bind(Uuid::new_v4())
+    .bind(user.id)
+    .bind(input.parent_id)
+    .bind(input.name)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok((StatusCode::CREATED, Json(folder)))
+}
+
+async fn create_file(
+    State(state): State<Shared>,
+    user: User,
+    Json(input): Json<NewFile>,
+) -> Result<(StatusCode, Json<Node>)> {
+    validate_name(&input.name)?;
+    if input.size < 0 {
+        return Err(Error::Invalid("negative file size"));
+    }
+    if input.size > state.storage.max_upload {
+        return Err(Error::TooLarge);
+    }
+    let method = extract::method(&input.name);
+    if input.index {
+        validate_index(method, input.size)?;
+    }
+    let mut tx = state.pool.begin().await?;
+    check_parent(&mut tx, user.id, input.parent_id).await?;
+    let mut node: Node = sqlx::query_as("INSERT INTO nodes(id, owner_id, parent_id, name, kind, size, complete, index_method, index_status)
+        VALUES ($1, $2, $3, $4, 'file', $5, false, $6, $7) RETURNING *")
+        .bind(Uuid::new_v4()).bind(user.id).bind(input.parent_id).bind(input.name).bind(input.size)
+        .bind(method).bind(if input.index { "pending" } else { "disabled" }).fetch_one(&mut *tx).await?;
+    tx.commit().await?;
+    if input.size == 0 {
+        let mut upload = state.storage.upload(&state.pool, node.id, 0).await?;
+        transfer::finish(&state, node.id, &mut upload).await?;
+        node.complete = true;
+    }
+    Ok((StatusCode::CREATED, Json(node)))
+}
+
+async fn edit(
+    State(state): State<Shared>,
+    user: User,
+    Path(id): Path<Uuid>,
+    Json(input): Json<Edit>,
+) -> Result<Json<Node>> {
+    let mut tx = state.pool.begin().await?;
+    // Serialize moves for this tree: simultaneous A -> B and B -> A must
+    // not both validate against the old ancestry.
+    if input.parent_id.is_some() {
+        sqlx::query("SELECT id FROM users WHERE id = $1 FOR UPDATE")
+            .bind(user.id)
+            .execute(&mut *tx)
+            .await?;
+    }
+    let node: Node =
+        sqlx::query_as("SELECT * FROM nodes WHERE id = $1 AND owner_id = $2 FOR UPDATE")
+            .bind(id)
+            .bind(user.id)
+            .fetch_optional(&mut *tx)
+            .await?
+            .ok_or(Error::NotFound)?;
+    let parent = input.parent_id.unwrap_or(node.parent_id);
+    if parent != node.parent_id {
+        check_parent(&mut tx, user.id, parent).await?;
+        if node.kind == "folder" && parent.is_some() {
+            let cycle: bool = sqlx::query_scalar(
+                "WITH RECURSIVE ancestors AS (
+                SELECT id, parent_id FROM nodes WHERE id = $1 UNION ALL
+                SELECT n.id, n.parent_id FROM nodes n JOIN ancestors a ON n.id = a.parent_id
+            ) SELECT EXISTS (SELECT FROM ancestors WHERE id = $2)",
+            )
+            .bind(parent)
+            .bind(id)
+            .fetch_one(&mut *tx)
+            .await?;
+            if cycle {
+                return Err(Error::Conflict("folder cannot contain itself"));
+            }
+        }
+    }
+    let name = input.name.as_deref().unwrap_or(&node.name);
+    validate_name(name)?;
+    let method = if node.kind == "file" {
+        extract::method(name)
+    } else {
+        None
+    };
+    if node.index_status != "disabled"
+        && (method != node.index_method.as_deref()
+            || !name
+                .rsplit('.')
+                .next()
+                .unwrap_or_default()
+                .eq_ignore_ascii_case(node.name.rsplit('.').next().unwrap_or_default()))
+    {
+        return Err(Error::Conflict("cannot change format of an indexed file"));
+    }
+    let updated = sqlx::query_as(
+        "UPDATE nodes SET parent_id = $2, name = $3, index_method = $4 WHERE id = $1 RETURNING *",
+    )
+    .bind(id)
+    .bind(parent)
+    .bind(name)
+    .bind(method)
+    .fetch_one(&mut *tx)
+    .await?;
+    tx.commit().await?;
+    Ok(Json(updated))
+}
+
+async fn remove(
+    State(state): State<Shared>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    let mut tx = state.pool.begin().await?;
+    let deleted =
+        sqlx::query_as::<_, Node>("DELETE FROM nodes WHERE id = $1 AND owner_id = $2 RETURNING *")
+            .bind(id)
+            .bind(user.id)
+            .fetch_optional(&mut *tx)
+            .await;
+    if let Err(sqlx::Error::Database(e)) = &deleted
+        && e.is_foreign_key_violation()
+    {
+        return Err(Error::Conflict("folder is not empty"));
+    }
+    let node = deleted?.ok_or(Error::NotFound)?;
+    if node.kind == "file" {
+        sqlx::query("INSERT INTO purge_queue(file_id, vectors) VALUES ($1, $2)")
+            .bind(node.id)
+            .bind(node.index_status != "disabled")
+            .execute(&mut *tx)
+            .await?;
+    }
+    tx.commit().await?;
+    state.work.notify_one();
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn queue_index(
+    State(state): State<Shared>,
+    user: User,
+    Path(id): Path<Uuid>,
+) -> Result<StatusCode> {
+    let mut tx = state.pool.begin().await?;
+    let node: Node = sqlx::query_as(
+        "SELECT * FROM nodes WHERE id = $1 AND owner_id = $2 AND kind = 'file' FOR UPDATE",
+    )
+    .bind(id)
+    .bind(user.id)
+    .fetch_optional(&mut *tx)
+    .await?
+    .ok_or(Error::NotFound)?;
+    if !node.complete || matches!(node.index_status.as_str(), "queued" | "processing") {
+        return Err(Error::Conflict("upload or indexing in progress"));
+    }
+    validate_index(node.index_method.as_deref(), node.file_size()? as i64)?;
+    sqlx::query("UPDATE nodes SET index_status = 'queued', index_error = NULL WHERE id = $1")
+        .bind(id)
+        .execute(&mut *tx)
+        .await?;
+    tx.commit().await?;
+    state.work.notify_one();
+    Ok(StatusCode::ACCEPTED)
+}

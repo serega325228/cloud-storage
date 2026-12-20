@@ -1,0 +1,55 @@
+name: cloud-storage-integration
+services:
+  postgres:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_DB: integration
+      POSTGRES_PASSWORD: integration
+    tmpfs:
+      - /var/lib/postgresql/data
+    healthcheck:
+      test: [CMD-SHELL, pg_isready -U postgres -d integration -h 127.0.0.1]
+      interval: 1s
+      timeout: 3s
+      retries: 30
+
+  qdrant:
+    image: qdrant/qdrant:v1.15.5
+    environment:
+      QDRANT__TELEMETRY_DISABLED: "true"
+    tmpfs:
+      - /qdrant/storage
+
+  embeddings:
+    build:
+      context: tests
+      dockerfile: models.Dockerfile
+      target: embeddings
+
+  chat:
+    build:
+      context: tests
+      dockerfile: models.Dockerfile
+      target: chat
+
+  api:
+    build:
+      context: .
+      additional_contexts:
+        fileloft: ../fileloft
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:integration@postgres/integration
+      QDRANT_URL: http://qdrant:6333
+      EMBEDDING_BASE_URL: http://embeddings:8080/v1
+      EMBEDDING_MODEL: bge-small
+      CHAT_BASE_URL: http://chat:8080/v1
+      CHAT_MODEL: qwen
+    tmpfs:
+      - /data:uid=10001,gid=10001,mode=0700
+
+  integration:
+    build: tests
+    depends_on: [api, qdrant, embeddings, chat]
