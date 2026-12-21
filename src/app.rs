@@ -19,7 +19,7 @@ use crate::{
     files,
     rag::{self, Rag},
     state::{AppState, Shared},
-    storage::Storage,
+    storage::{Maintenance, Storage},
 };
 
 async fn health(State(state): State<Shared>) -> Result<StatusCode> {
@@ -31,7 +31,13 @@ pub async fn run() -> anyhow::Result<()> {
     let config = Config::load()?;
     let tokens = auth::Tokens::new(&config.jwt_secret)?;
     let pool = db::get_pool(&config.database).await?;
-    let storage = Storage::new(config.root, config.max_upload).await?;
+    let storage = Storage::new(
+        config.root,
+        config.max_upload,
+        &pool,
+        config.storage_metadata,
+    )
+    .await?;
     let state = Arc::new(AppState {
         pool,
         storage,
@@ -51,6 +57,8 @@ pub async fn run() -> anyhow::Result<()> {
         work: Notify::new(),
         password_slots: Arc::new(Semaphore::new(4)),
     });
+    let mut maintenance = Maintenance::default();
+    maintenance.tick(&state).await?;
     let app = Router::new()
         .route("/health", get(health))
         .merge(auth::routes())
@@ -65,6 +73,7 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::select! {
         result = axum::serve(listener, app).into_future() => result?,
         result = worker => result?,
+        () = maintenance.run(&state) => (),
         () = db::expire_sessions(&state.pool) => (),
     }
     Ok(())

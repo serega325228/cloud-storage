@@ -3,10 +3,13 @@ use std::{env, net::SocketAddr, path::PathBuf};
 use anyhow::{Context, Result, ensure};
 use reqwest::Url;
 
+use crate::storage::MetadataMode;
+
 pub struct Config {
     pub bind: SocketAddr,
     pub database: String,
     pub root: PathBuf,
+    pub storage_metadata: MetadataMode,
     pub max_upload: i64,
     pub jwt_secret: String,
     pub ai: Option<AiConfig>,
@@ -88,6 +91,11 @@ impl Config {
             .parse()
             .context("invalid MAX_UPLOAD_BYTES")?;
         ensure!(max_upload > 0, "MAX_UPLOAD_BYTES must be positive");
+        let storage_metadata = match setting("STORAGE_METADATA", "postgres").as_str() {
+            "postgres" => MetadataMode::Postgres,
+            "json" => MetadataMode::Json,
+            _ => anyhow::bail!("STORAGE_METADATA must be postgres or json"),
+        };
         Ok(Self {
             bind: setting("BIND_ADDR", "127.0.0.1:3000")
                 .parse()
@@ -95,6 +103,7 @@ impl Config {
             database: env::var("DATABASE_URL")
                 .context("set DATABASE_URL to a PostgreSQL database")?,
             root: setting("STORAGE_ROOT", "data").into(),
+            storage_metadata,
             max_upload,
             jwt_secret: env::var("JWT_SECRET")
                 .context("set JWT_SECRET to a private random secret")?,

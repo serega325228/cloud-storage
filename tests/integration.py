@@ -228,7 +228,10 @@ def chunk(owner, path, offset, data, status=204, *, corrupt=False):
 def check_transfers(owner, reader, folder):
     empty = owner.post("/files", CREATED, name="empty.bin", size=0)
     assert empty["complete"] and empty["size"] == 0
-    assert owner.request("GET", f"/files/{empty['id']}/content")[1] == b""
+    empty_path = f"/files/{empty['id']}/content"
+    assert owner.request("GET", empty_path)[1] == b""
+    headers, _ = owner.request("GET", empty_path, status=416, Range="bytes=0-")
+    assert headers["Content-Range"] == "bytes */0"
     owner.request("DELETE", f"/nodes/{empty['id']}", status=UPDATED)
 
     step = 1024 * 1024
@@ -245,7 +248,12 @@ def check_transfers(owner, reader, folder):
     chunk(owner, path, step, b"bad checksum", 422, corrupt=True)
     check_offset(owner, path, step, len(data))
     for offset in range(step, len(data), step):
-        chunk(owner, path, offset, data[offset:offset + step])
+        part = data[offset:offset + step]
+        if offset + len(part) == len(data):
+            chunk(owner, path, offset, part, 422, corrupt=True)
+            assert not owner.get(f"/nodes/{file_id}")["complete"]
+            check_offset(owner, path, offset, len(data))
+        chunk(owner, path, offset, part)
     check_offset(owner, path, len(data), len(data))
     assert owner.get(f"/nodes/{file_id}")["complete"]
     downloaded = owner.request("GET", path)[1]
@@ -254,7 +262,18 @@ def check_transfers(owner, reader, folder):
     headers, partial = owner.request("GET", path, status=206, Range=f"bytes={start}-{end}")
     assert headers["Content-Range"] == f"bytes {start}-{end}/{len(data)}"
     assert partial == data[start:end + 1]
-    owner.request("GET", path, status=416, Range=f"bytes={len(data)}-")
+    for request, start, end in (
+        ("bytes=0-0", 0, 0),
+        ("bytes=-7", len(data) - 7, len(data) - 1),
+        (f"bytes={len(data) - 1}-", len(data) - 1, len(data) - 1),
+        (f"bytes={len(data) - 2}-{len(data) + 10}", len(data) - 2, len(data) - 1),
+    ):
+        headers, part = owner.request("GET", path, status=206, Range=request)
+        assert headers["Content-Range"] == f"bytes {start}-{end}/{len(data)}"
+        assert int(headers["Content-Length"]) == end - start + 1
+        assert part == data[start:end + 1]
+    headers, _ = owner.request("GET", path, status=416, Range=f"bytes={len(data)}-")
+    assert headers["Content-Range"] == f"bytes */{len(data)}"
 
     owner.request("PATCH", f"/nodes/{file_id}", {"name": "renamed.bin"}, status=UPDATED)
     assert owner.get(f"/nodes/{file_id}")["name"] == "renamed.bin"
@@ -410,8 +429,23 @@ def check_storage_only():
     client.request("POST", f"/files/{node['id']}/index", status=503)
     for endpoint in ("/search", "/chat"):
         client.request("POST", endpoint, {"query": QUERY}, status=503)
-    client.request("DELETE", f"/nodes/{node['id']}", status=204)
-    client.request("GET", path, status=404)
+    with psycopg2.connect(host="offline-db", dbname="integration", user="postgres",
+                          password="integration") as db, db.cursor() as cursor:
+        cursor.execute("SELECT publication FROM fileloft_uploads WHERE id = %s", (node["id"],))
+        assert cursor.fetchone() == ("published",)
+        client.request("DELETE", f"/nodes/{node['id']}", status=204)
+        client.request("GET", path, status=404)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            cursor.execute("""
+                SELECT EXISTS (SELECT FROM fileloft_uploads WHERE id = %s),
+                       EXISTS (SELECT FROM purge_queue WHERE file_id = %s)
+            """, (node["id"], node["id"]))
+            if cursor.fetchone() == (False, False):
+                break
+            time.sleep(0.1)
+        else:
+            raise TimeoutError("storage-only deletion did not reclaim the payload")
     print("Network-isolated storage without AI passed")
 
 

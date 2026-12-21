@@ -1,7 +1,6 @@
 use std::time::Duration;
 
 use anyhow::{Context, Result, ensure};
-use fileloft_core::store::SendUpload;
 use sqlx::FromRow;
 use text_splitter::{ChunkConfig, TextSplitter};
 use tokio::{
@@ -29,11 +28,12 @@ fn chunks(text: &str) -> Result<Vec<&str>> {
 }
 
 async fn index(state: &Shared, rag: &Rag, job: &Job) -> Result<()> {
-    let upload = state.storage.open(job.id).await.context("opening file")?;
     let mut data = Vec::with_capacity(job.size as usize);
-    upload
-        .read_content()
-        .await?
+    state
+        .storage
+        .read(job.id)
+        .await
+        .context("opening file")?
         .take(job.size as u64)
         .read_to_end(&mut data)
         .await?;
@@ -123,35 +123,21 @@ async fn process_one(state: &Shared) -> Result<bool> {
     Ok(true)
 }
 
-async fn purge_one(state: &Shared) -> Result<bool> {
-    let pending: Option<(Uuid, bool, bool)> = sqlx::query_as(
-        "UPDATE purge_queue SET retry_at = now() + interval '1 minute'
-        WHERE file_id = (SELECT file_id FROM purge_queue WHERE retry_at <= now() AND (payload OR $1)
-            ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING file_id, payload, vectors",
-    )
-    .bind(state.rag.is_some())
-    .fetch_optional(&state.pool)
-    .await?;
-    let Some((id, payload, vectors)) = pending else {
+async fn purge_vectors(state: &Shared) -> Result<bool> {
+    let Some(rag) = &state.rag else {
         return Ok(false);
     };
-    if payload {
-        state.storage.delete(id).await?;
-    }
-    if vectors {
-        // Storage-only mode must still erase the bytes. Keep the vector
-        // tombstone until the operator enables AI again.
-        if payload {
-            sqlx::query("UPDATE purge_queue SET payload = false WHERE file_id = $1")
-                .bind(id)
-                .execute(&state.pool)
-                .await?;
-        }
-        let Some(rag) = &state.rag else {
-            return Ok(true);
-        };
-        rag.vectors.clear(id).await?;
-    }
+    let pending: Option<Uuid> = sqlx::query_scalar(
+        "UPDATE purge_queue SET retry_at = now() + interval '1 minute'
+        WHERE file_id = (SELECT file_id FROM purge_queue WHERE NOT payload AND vectors AND retry_at <= now()
+            ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED) RETURNING file_id",
+    )
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some(id) = pending else {
+        return Ok(false);
+    };
+    rag.vectors.clear(id).await?;
     sqlx::query("DELETE FROM purge_queue WHERE file_id = $1")
         .bind(id)
         .execute(&state.pool)
@@ -161,8 +147,8 @@ async fn purge_one(state: &Shared) -> Result<bool> {
 
 pub async fn worker(state: Shared) {
     loop {
-        let purged = purge_one(&state).await.unwrap_or_else(|e| {
-            eprintln!("file cleanup: {e:#}");
+        let purged = purge_vectors(&state).await.unwrap_or_else(|e| {
+            eprintln!("vector cleanup: {e:#}");
             false
         });
         let indexed = process_one(&state).await.unwrap_or_else(|e| {

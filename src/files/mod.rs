@@ -8,6 +8,7 @@ use axum::{
     http::StatusCode,
     routing::{delete, get, post},
 };
+use fileloft_core::chunk::ChunkOptions;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sqlx::PgConnection;
@@ -155,8 +156,17 @@ async fn create_file(
         .bind(method).bind(if input.index { "pending" } else { "disabled" }).fetch_one(&mut *tx).await?;
     tx.commit().await?;
     if input.size == 0 {
-        let mut upload = state.storage.upload(&state.pool, node.id, 0).await?;
-        transfer::finish(&state, node.id, &mut upload).await?;
+        state
+            .storage
+            .write(
+                &state.pool,
+                node.id,
+                0,
+                0,
+                &mut tokio::io::empty(),
+                ChunkOptions::default(),
+            )
+            .await?;
         node.complete = true;
     }
     Ok((StatusCode::CREATED, Json(node)))
@@ -259,7 +269,6 @@ async fn remove(
             .await?;
     }
     tx.commit().await?;
-    state.work.notify_one();
     Ok(StatusCode::NO_CONTENT)
 }
 

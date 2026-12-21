@@ -30,13 +30,26 @@ pub enum ServiceError {
     #[error("provider failure: {0}")]
     Provider(anyhow::Error),
     #[error(transparent)]
-    Storage(#[from] TusError),
+    Storage(TusError),
     #[error(transparent)]
     Database(#[from] sqlx::Error),
     #[error(transparent)]
     Io(#[from] std::io::Error),
     #[error(transparent)]
     Internal(#[from] anyhow::Error),
+}
+
+impl From<TusError> for ServiceError {
+    fn from(error: TusError) -> Self {
+        match error {
+            TusError::ChecksumMismatch => Self::Checksum,
+            TusError::BodyLengthMismatch { .. } => Self::Invalid("chunk length mismatch"),
+            TusError::ExceedsUploadLength { .. } | TusError::EntityTooLarge { .. } => {
+                Self::TooLarge
+            }
+            error => Self::Storage(error),
+        }
+    }
 }
 
 impl IntoResponse for ServiceError {

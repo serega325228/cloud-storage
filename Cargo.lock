@@ -334,6 +334,7 @@ dependencies = [
  "chrono",
  "dotenvy",
  "fileloft-core",
+ "fileloft-info-postgres",
  "fileloft-store-fs",
  "futures-util",
  "jsonwebtoken",
@@ -683,14 +684,27 @@ dependencies = [
 ]
 
 [[package]]
-name = "fileloft-store-fs"
+name = "fileloft-info-postgres"
 version = "0.3.1"
 dependencies = [
  "fileloft-core",
+ "futures",
+ "sqlx",
+ "uuid",
+]
+
+[[package]]
+name = "fileloft-store-fs"
+version = "0.3.1"
+dependencies = [
+ "chrono",
+ "fileloft-core",
  "fs4",
+ "futures",
  "serde",
  "serde_json",
  "tokio",
+ "tracing",
  "uuid",
 ]
 

@@ -12,6 +12,7 @@ base64 = "0.22"
 chrono = { version = "0.4.45", features = ["serde"] }
 dotenvy = "0.15.7"
 fileloft-core = { path = "../fileloft/crates/fileloft-core" }
+fileloft-info-postgres = { path = "../fileloft/crates/fileloft-info-postgres" }
 fileloft-store-fs = { path = "../fileloft/crates/fileloft-store-fs" }
 futures-util = "0.3"
 jsonwebtoken = { version = "12", default-features = false, features = ["aws_lc_rs"] }

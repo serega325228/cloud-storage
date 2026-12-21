@@ -47,6 +47,7 @@ CREATE TABLE nodes (
 );
 CREATE INDEX nodes_parent ON nodes(parent_id);
 CREATE INDEX nodes_work ON nodes(created_at) WHERE index_status IN ('queued', 'processing');
+CREATE INDEX nodes_empty_uploads ON nodes(id) WHERE kind = 'file' AND NOT complete AND size = 0;
 
 CREATE TABLE shares (
     user_id uuid NOT NULL REFERENCES users ON DELETE CASCADE,
@@ -84,4 +85,42 @@ CREATE TABLE purge_queue (
     payload boolean NOT NULL DEFAULT true,
     vectors boolean NOT NULL,
     retry_at timestamptz NOT NULL DEFAULT now()
+);
+
+-- Fileloft's PostgreSQL metadata schema. Upload bytes stay on the bound volume.
+CREATE TABLE fileloft_authority (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    id uuid NOT NULL DEFAULT gen_random_uuid()
+);
+
+INSERT INTO fileloft_authority DEFAULT VALUES;
+
+CREATE TABLE fileloft_uploads (
+    id text COLLATE "C" PRIMARY KEY,
+    record jsonb NOT NULL,
+    namespace uuid GENERATED ALWAYS AS ((record->>'payload_namespace')::uuid) STORED,
+    generation uuid GENERATED ALWAYS AS ((record->>'generation')::uuid) STORED,
+    committed_offset numeric GENERATED ALWAYS AS ((record->>'offset')::numeric) STORED NOT NULL,
+    declared_size numeric GENERATED ALWAYS AS ((record->>'size')::numeric) STORED,
+    deleting boolean GENERATED ALWAYS AS ((record->>'deleting')::boolean) STORED NOT NULL,
+    publication text GENERATED ALWAYS AS (record->>'publication') STORED NOT NULL,
+    handoff_pending boolean GENERATED ALWAYS AS ((record->>'handoff_pending')::boolean) STORED NOT NULL,
+    CHECK (record ? 'id' AND record->>'id' = id),
+    CHECK (committed_offset BETWEEN 0 AND 18446744073709551615 AND scale(committed_offset) = 0),
+    CHECK (declared_size IS NULL OR (declared_size BETWEEN committed_offset AND 18446744073709551615 AND scale(declared_size) = 0)),
+    CHECK (record->>'layout' IN ('parts', 'single_file_v1')),
+    CHECK (record->>'layout' <> 'single_file_v1' OR (namespace IS NOT NULL AND generation IS NOT NULL)),
+    CHECK (publication IN ('unpublished', 'approved', 'published')),
+    CHECK (publication = 'unpublished' OR (declared_size IS NOT NULL AND declared_size = committed_offset)),
+    CHECK (NOT handoff_pending OR (publication = 'published' AND NOT deleting))
+);
+
+CREATE INDEX fileloft_uploads_namespace ON fileloft_uploads (namespace, id);
+CREATE INDEX fileloft_uploads_pending_handoff ON fileloft_uploads (namespace, id) WHERE handoff_pending;
+
+-- The application's node IDs belong to one payload volume, not any root using
+-- the same PostgreSQL authority. Bind at first use of an empty installation.
+CREATE TABLE storage_volume (
+    singleton boolean PRIMARY KEY DEFAULT true CHECK (singleton),
+    namespace uuid NOT NULL
 );

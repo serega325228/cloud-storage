@@ -62,6 +62,7 @@ services:
       JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET to a private random secret in .env}
       AI_ENABLED: ${AI_ENABLED:-true}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10737418240}
+      STORAGE_METADATA: ${STORAGE_METADATA:-postgres}
       QDRANT_URL: http://qdrant:6333
       QDRANT_COLLECTION: ${QDRANT_COLLECTION:-storage_chunks}
       EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-http://embeddings:8080/v1}
