@@ -1,92 +1,227 @@
-use std::{
-    env,
-    io::{Cursor, Read},
-    path::Path,
-    process::Stdio,
-    time::Duration,
-};
+use std::{env, fs, os::unix::fs::PermissionsExt, path::Path, process::Stdio, time::Duration};
 
 use anyhow::{Context, Result, bail, ensure};
-use quick_xml::{Reader, escape::resolve_xml_entity, events::Event};
+use tempfile::TempDir;
 use tokio::{
-    io::{AsyncRead, AsyncReadExt, AsyncWriteExt},
+    io::{AsyncRead, AsyncReadExt},
     process::Command,
     task::spawn_blocking,
     time::timeout,
 };
-use zip::ZipArchive;
+
+use crate::files::MAX_INDEX_BYTES;
 
 const TEXT_LIMIT: usize = 1024 * 1024;
-const XML_LIMIT: usize = 8 * TEXT_LIMIT;
 const CONVERSION_TIMEOUT: Duration = Duration::from_secs(60);
 
+#[derive(Clone, Copy)]
 enum Format {
     Plain,
+    Markdown,
     Docx,
     Pdf,
-    Image,
+    Png,
+    Jpeg,
+    Tiff,
+    Bmp,
+    Webp,
 }
 
-fn format(name: &str) -> Option<Format> {
-    let extension = Path::new(name).extension()?.to_str()?;
-    let matches = |ext: &str| extension.eq_ignore_ascii_case(ext);
-    if ["txt", "md", "markdown"].into_iter().any(matches) {
-        Some(Format::Plain)
-    } else if matches("docx") {
-        Some(Format::Docx)
-    } else if matches("pdf") {
-        Some(Format::Pdf)
-    } else if ["png", "jpg", "jpeg", "tif", "tiff", "bmp", "webp"]
+impl Format {
+    fn from_name(name: &str) -> Option<Self> {
+        let extension = Path::new(name).extension()?.to_str()?;
+        [
+            ("txt", Self::Plain),
+            ("md", Self::Markdown),
+            ("markdown", Self::Markdown),
+            ("docx", Self::Docx),
+            ("pdf", Self::Pdf),
+            ("png", Self::Png),
+            ("jpg", Self::Jpeg),
+            ("jpeg", Self::Jpeg),
+            ("tif", Self::Tiff),
+            ("tiff", Self::Tiff),
+            ("bmp", Self::Bmp),
+            ("webp", Self::Webp),
+        ]
         .into_iter()
-        .any(matches)
-    {
-        Some(Format::Image)
-    } else {
-        None
+        .find_map(|(ext, format)| extension.eq_ignore_ascii_case(ext).then_some(format))
+    }
+
+    fn ocr(self) -> bool {
+        matches!(
+            self,
+            Self::Png | Self::Jpeg | Self::Tiff | Self::Bmp | Self::Webp
+        )
+    }
+
+    // Pin the parser rather than letting an upload select any of Xberg's
+    // supported formats. Only the converter decodes images and opens archives.
+    fn validated_mime(self, data: &[u8]) -> Result<&'static str> {
+        ensure!(!data.is_empty(), "empty document");
+        ensure!(
+            data.len() <= MAX_INDEX_BYTES as usize,
+            "document exceeds 32 MiB"
+        );
+        if self.ocr() {
+            ensure!(data.len() >= 12, "incomplete image header");
+        }
+        Ok(match self {
+            Self::Plain | Self::Markdown => {
+                ensure!(data.len() <= TEXT_LIMIT, "text exceeds 1 MiB");
+                // Xberg accepts lossy UTF-8. Reject binary or empty text first.
+                let text = str::from_utf8(data).context("expected UTF-8 text")?;
+                ensure!(
+                    text.chars().any(|c| !separator(c)),
+                    "no readable text found"
+                );
+                if matches!(self, Self::Plain) {
+                    "text/plain"
+                } else {
+                    "text/markdown"
+                }
+            }
+            Self::Docx if data.starts_with(b"PK\x03\x04") => {
+                "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+            }
+            Self::Pdf if data.starts_with(b"%PDF-") => "application/pdf",
+            Self::Png if data.starts_with(b"\x89PNG\r\n\x1a\n") => "image/png",
+            Self::Jpeg if data.starts_with(b"\xff\xd8\xff") => "image/jpeg",
+            Self::Tiff if data.starts_with(b"II*\0") || data.starts_with(b"MM\0*") => "image/tiff",
+            Self::Bmp if data.starts_with(b"BM") && data[6..10] == [0; 4] => "image/bmp",
+            Self::Webp if data.starts_with(b"RIFF") && data[8..].starts_with(b"WEBPVP8") => {
+                "image/webp"
+            }
+            _ => bail!("content does not match document format"),
+        })
     }
 }
 
 pub(crate) fn method(name: &str) -> Option<&'static str> {
-    match format(name)? {
-        Format::Image => Some("ocr"),
-        _ => Some("text"),
-    }
+    Some(if Format::from_name(name)?.ocr() {
+        "ocr"
+    } else {
+        "text"
+    })
 }
 
 pub(crate) async fn extract(name: &str, data: Vec<u8>) -> Result<String> {
-    let format = format(name).context("unsupported document format")?;
-    let data = match format {
-        Format::Pdf => convert("pdftotext", &["-enc", "UTF-8", "-", "-"], data).await?,
-        Format::Image => {
-            ensure!(is_image(&data), "unsupported image content");
-            let lang = env::var("OCR_LANG").unwrap_or_else(|_| "eng".into());
-            convert("tesseract", &["stdin", "stdout", "-l", &lang], data).await?
-        }
-        _ => data,
-    };
-    spawn_blocking(move || {
-        let mut text = IndexText::default();
-        if matches!(format, Format::Docx) {
-            read_docx(&data, &mut text)?;
-        } else {
-            ensure!(data.len() <= TEXT_LIMIT, "text exceeds 1 MiB");
-            text.append(str::from_utf8(&data).context("expected UTF-8 text")?)?;
-        }
-        ensure!(!text.value.is_empty(), "no readable text found");
-        Ok(text.value)
-    })
-    .await?
+    let format = Format::from_name(name).context("unsupported document format")?;
+    let (dir, mime) = spawn_blocking(move || prepare(format, data)).await??;
+    let output = convert(dir.path(), mime, format.ocr()).await?;
+    spawn_blocking(move || normalize(&output)).await?
 }
 
-// Tesseract treats unrecognized input as a list of local filenames, even on stdin.
-fn is_image(data: &[u8]) -> bool {
-    data.len() >= 12
-        && (data.starts_with(b"\x89PNG\r\n\x1a\n")
-            || data.starts_with(b"\xff\xd8\xff")
-            || data.starts_with(b"II*\0")
-            || data.starts_with(b"MM\0*")
-            || data.starts_with(b"BM")
-            || (data.starts_with(b"RIFF") && &data[8..12] == b"WEBP"))
+fn prepare(format: Format, mut data: Vec<u8>) -> Result<(TempDir, &'static str)> {
+    let mime = format.validated_mime(&data)?;
+    if matches!(format, Format::Markdown) {
+        // Markdown parsers can replace NUL with a visible replacement character.
+        for byte in &mut data {
+            if *byte == 0 {
+                *byte = b' ';
+            }
+        }
+    }
+    let dir = tempfile::Builder::new()
+        .permissions(fs::Permissions::from_mode(0o700))
+        .tempdir()?;
+    fs::write(dir.path().join("input"), data)?;
+    Ok((dir, mime))
+}
+
+fn valid_language(language: &str) -> bool {
+    language.len() <= 255
+        && language.split('+').all(|code| {
+            !code.is_empty() && code.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        })
+}
+
+// Only the primary document is eligible for indexing, not its attachments.
+const EXTRACTION_CONFIG: &str = r#"{
+    "use_cache": false,
+    "max_archive_depth": 0,
+    "max_embedded_file_bytes": 0,
+    "images": {"extract_images": false},
+    "enable_quality_processing": false,
+    "strict_parse": true,
+    "security_limits": {"max_archive_size": 67108864, "max_pages": 1024},
+    "concurrency": {"max_threads": 1}
+}"#;
+
+async fn convert(dir: &Path, mime: &str, ocr: bool) -> Result<Vec<u8>> {
+    // prlimit execs the CLI in place, so cancellation kills the converter itself.
+    let mut command = Command::new("/usr/bin/prlimit");
+    command
+        .args([
+            "--as=536870912",
+            "--core=0",
+            "--fsize=67108864",
+            "--",
+            "/usr/local/bin/xberg",
+            "extract",
+            "--no-config-discovery",
+            "--config-json",
+            EXTRACTION_CONFIG,
+            "--format",
+            "text",
+            "--content-format",
+            "plain",
+            "--mime-type",
+            mime,
+            "input",
+        ])
+        .current_dir(dir)
+        .env_clear()
+        .env("HOME", dir)
+        .env("TMPDIR", dir)
+        .env("XBERG_CACHE_DIR", dir)
+        .env("MALLOC_ARENA_MAX", "2")
+        .env("TOKIO_WORKER_THREADS", "1")
+        .env("RAYON_NUM_THREADS", "1")
+        .env("OMP_THREAD_LIMIT", "1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if ocr {
+        let language = env::var("OCR_LANG").unwrap_or_else(|_| "eng".into());
+        ensure!(valid_language(&language), "invalid OCR language");
+        // Do not let the converter download missing language models at runtime.
+        let tessdata = Path::new("/usr/share/tesseract-ocr/5/tessdata");
+        for code in language.split('+') {
+            ensure!(
+                tessdata.join(format!("{code}.traineddata")).is_file(),
+                "missing OCR language data"
+            );
+        }
+        command.env("TESSDATA_PREFIX", tessdata).args([
+            "--ocr",
+            "true",
+            "--ocr-backend",
+            "tesseract",
+            "--ocr-language",
+            &language,
+        ]);
+    } else {
+        command.args(["--disable-ocr", "true"]);
+    }
+    let mut child = command
+        .spawn()
+        .context("could not start Xberg via prlimit")?;
+    let stdout = child.stdout.take().context("missing converter stdout")?;
+    let result = timeout(CONVERSION_TIMEOUT, async {
+        let output = read_output(stdout).await?;
+        let status = child.wait().await?;
+        ensure!(status.success(), "Xberg failed ({status})");
+        Ok(output)
+    })
+    .await
+    .context("Xberg timed out")
+    .and_then(|result| result);
+    if result.is_err() && child.id().is_some() {
+        child.kill().await?;
+    }
+    result
 }
 
 async fn read_output(stdout: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
@@ -99,144 +234,26 @@ async fn read_output(stdout: impl AsyncRead + Unpin) -> Result<Vec<u8>> {
     Ok(output)
 }
 
-async fn convert(tool: &str, args: &[&str], data: Vec<u8>) -> Result<Vec<u8>> {
-    // prlimit execs the converter in place, so cancellation kills the converter itself.
-    let mut child = Command::new("/usr/bin/prlimit")
-        .args(["--as=536870912", "--core=0", "--", tool])
-        .args(args)
-        .env_clear()
-        .env("PATH", "/usr/bin:/bin")
-        .env("OMP_THREAD_LIMIT", "1")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("could not start {tool} via prlimit"))?;
-    let mut stdin = child.stdin.take().context("missing converter stdin")?;
-    let stdout = child.stdout.take().context("missing converter stdout")?;
-    let result = timeout(CONVERSION_TIMEOUT, async {
-        // Drop stdin as soon as the write completes: both tools need EOF.
-        let (_, output) = tokio::try_join!(
-            async move {
-                stdin
-                    .write_all(&data)
-                    .await
-                    .context("writing converter input")
-            },
-            read_output(stdout),
-        )?;
-        let status = child.wait().await?;
-        ensure!(status.success(), "{tool} failed ({status})");
-        Ok(output)
-    })
-    .await
-    .with_context(|| format!("{tool} timed out"))
-    .and_then(|result| result);
-    if result.is_err() && child.id().is_some() {
-        child.kill().await?;
-    }
-    result
+fn separator(ch: char) -> bool {
+    ch.is_whitespace() || ch.is_control() || ch == '\u{feff}'
 }
 
-// Runs can split a word. Only insert a separator when the source supplies one.
-#[derive(Default)]
-struct IndexText {
-    value: String,
-    space: bool,
-}
-
-impl IndexText {
-    fn append(&mut self, fragment: &str) -> Result<()> {
-        fragment.chars().try_for_each(|ch| self.push(ch))
-    }
-
-    fn push(&mut self, ch: char) -> Result<()> {
-        if ch.is_whitespace() || ch.is_control() || ch == '\u{feff}' {
-            self.space = !self.value.is_empty();
-        } else {
-            ensure!(
-                self.value.len() + usize::from(self.space) + ch.len_utf8() <= TEXT_LIMIT,
-                "text exceeds 1 MiB"
-            );
-            if self.space {
-                self.value.push(' ');
-                self.space = false;
-            }
-            self.value.push(ch);
+fn normalize(output: &[u8]) -> Result<String> {
+    let text = str::from_utf8(output).context("expected UTF-8 text")?;
+    let mut value = String::with_capacity(text.len());
+    for word in text.split(separator).filter(|word| !word.is_empty()) {
+        if !value.is_empty() {
+            value.push(' ');
         }
-        Ok(())
+        value.push_str(word);
     }
-}
-
-fn read_docx(data: &[u8], text: &mut IndexText) -> Result<()> {
-    let mut archive = ZipArchive::new(Cursor::new(data))?;
-    let document = archive.by_name("word/document.xml")?;
-    ensure!(
-        document.size() <= XML_LIMIT as u64,
-        "DOCX XML exceeds 8 MiB"
-    );
-    // Do not trust the uncompressed size in the ZIP directory.
-    let mut xml = String::new();
-    document
-        .take(XML_LIMIT as u64 + 1)
-        .read_to_string(&mut xml)?;
-    ensure!(xml.len() <= XML_LIMIT, "DOCX XML exceeds 8 MiB");
-
-    let mut reader = Reader::from_str(&xml);
-    reader.config_mut().expand_empty_elements = true;
-    let mut depth = 0;
-    let mut in_text = false;
-    loop {
-        match reader.read_event()? {
-            Event::Start(tag) => {
-                depth += 1;
-                ensure!(depth <= 256, "DOCX XML nesting too deep");
-                match tag.local_name().as_ref() {
-                    b"t" => in_text = true,
-                    b"p" | b"tab" | b"br" | b"cr" => text.push(' ')?,
-                    _ => {}
-                }
-            }
-            Event::End(tag) => {
-                depth -= 1;
-                if tag.local_name().as_ref() == b"t" {
-                    in_text = false;
-                }
-            }
-            Event::Text(value) if in_text => text.append(&value.decode()?)?,
-            Event::CData(value) if in_text => text.append(&value.decode()?)?,
-            Event::GeneralRef(reference) if in_text => {
-                if let Some(ch) = reference.resolve_char_ref()? {
-                    text.push(ch)?;
-                } else {
-                    let entity = reference.decode()?;
-                    text.append(resolve_xml_entity(&entity).context("unknown DOCX entity")?)?;
-                }
-            }
-            Event::DocType(_) => bail!("DOCTYPE is not supported in DOCX"),
-            Event::Eof => {
-                ensure!(depth == 0, "incomplete DOCX XML");
-                return Ok(());
-            }
-            _ => {}
-        }
-    }
+    ensure!(!value.is_empty(), "no readable text found");
+    Ok(value)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Write;
-    use zip::{CompressionMethod, ZipWriter, write::SimpleFileOptions};
-
-    fn archive(path: &str, xml: &str) -> Vec<u8> {
-        let mut zip = ZipWriter::new(Cursor::new(Vec::new()));
-        let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-        zip.start_file(path, options).unwrap();
-        zip.write_all(xml.as_bytes()).unwrap();
-        zip.finish().unwrap().into_inner()
-    }
 
     #[test]
     fn routes_by_final_extension_and_rejects_ocr_file_lists() {
@@ -244,64 +261,65 @@ mod tests {
         assert_eq!(method("notes.MARKDOWN"), Some("text"));
         assert_eq!(method("photo.png.exe"), None);
         assert_eq!(method("pdf"), None);
-        assert!(!is_image(b"/tmp/another-user.png\n"));
+        for name in ["a.png", "a.jpg", "a.tif", "a.bmp", "a.webp"] {
+            let format = Format::from_name(name).unwrap();
+            assert!(format.validated_mime(b"/tmp/another-user.png\n").is_err());
+        }
     }
 
-    #[tokio::test]
-    async fn normalizes_unicode_and_rejects_unreadable_text() {
-        let input = "\u{feff}  Caf\u{e9}\r\n\t世界\0данные\u{a0}";
-        assert_eq!(
-            extract("a.Md", input.into()).await.unwrap(),
-            "Café 世界 данные"
+    #[test]
+    fn rejects_mismatched_and_incomplete_document_headers() {
+        let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR";
+        assert!(Format::Png.validated_mime(&png[..8]).is_err());
+        assert!(Format::Jpeg.validated_mime(png).is_err());
+        assert!(
+            Format::Webp
+                .validated_mime(b"RIFF\0\0\0\0WAVEfmt ")
+                .is_err()
         );
-        assert!(extract("b.txt", vec![0xff]).await.is_err());
-        assert!(extract("c.txt", b"\t\n\0 ".to_vec()).await.is_err());
-    }
-
-    #[tokio::test]
-    async fn joins_runs_and_decodes_entities_without_indexing_field_codes() {
-        let xml = r#"<w:document xmlns:w="urn:test"><w:body>
-            <w:p><w:r><w:t>caf</w:t></w:r><w:r><w:t>é &amp; &#x4E16;&#30028;</w:t>
-            <w:tab/><w:t><![CDATA[<raw>]]></w:t><w:br/><w:t>line</w:t></w:r></w:p>
-            <w:p><w:instrText>hidden</w:instrText><w:t>next</w:t></w:p>
-            </w:body></w:document>"#;
-        let data = archive("word/document.xml", xml);
-        assert_eq!(
-            extract("a.DOCX", data).await.unwrap(),
-            "café & 世界 <raw> line next"
+        assert!(
+            Format::Bmp
+                .validated_mime(b"BM/another-user.png\n")
+                .is_err()
         );
+        assert!(Format::Docx.validated_mime(b"%PDF-1.7\n").is_err());
+        assert!(Format::Pdf.validated_mime(b"PK\x03\x04").is_err());
     }
 
-    #[tokio::test]
-    async fn rejects_invalid_or_misplaced_document_xml() {
-        let data = archive("../word/document.xml", "<t>outside</t>");
-        assert!(extract("a.docx", data).await.is_err());
-        for xml in [
-            "<t>partial",
-            "<t>&unknown;</t>",
-            "<!DOCTYPE t><t>unsafe</t>",
+    #[test]
+    fn accepts_language_combinations_but_not_paths_or_arguments() {
+        assert!(valid_language("eng+chi_sim"));
+        for language in [
+            "",
+            "eng+",
+            "--config",
+            "../eng",
+            "eng\nfra",
+            "eng+/tmp/model",
         ] {
-            let data = archive("word/document.xml", xml);
-            assert!(extract("b.docx", data).await.is_err());
+            assert!(!valid_language(language));
+        }
+    }
+
+    #[test]
+    fn normalizes_unicode_and_rejects_unreadable_text() {
+        let input = "\u{feff}  Caf\u{e9}\r\n\t世界\0данные\u{a0}";
+        assert_eq!(normalize(input.as_bytes()).unwrap(), "Café 世界 данные");
+        for unreadable in [&[][..], &[0xff], b"\t\n\0 "] {
+            assert!(Format::Plain.validated_mime(unreadable).is_err());
+            assert!(Format::Markdown.validated_mime(unreadable).is_err());
+            assert!(normalize(unreadable).is_err());
         }
     }
 
     #[tokio::test]
     async fn enforces_byte_limits_without_returning_truncated_text() {
-        let data = vec![b'x'; TEXT_LIMIT + 1];
+        let mut data = vec![b'x'; TEXT_LIMIT - 1];
+        data.extend_from_slice("é".as_bytes());
         assert!(read_output(data.as_slice()).await.is_err());
-        assert!(extract("a.txt", data).await.is_err());
-        let xml = format!("<t>{}é</t>", "x".repeat(TEXT_LIMIT - 1));
-        assert!(
-            extract("b.docx", archive("word/document.xml", &xml))
-                .await
-                .is_err()
-        );
-        let xml = format!("<t>small</t><!--{}-->", " ".repeat(XML_LIMIT));
-        assert!(
-            extract("c.docx", archive("word/document.xml", &xml))
-                .await
-                .is_err()
-        );
+        assert!(Format::Plain.validated_mime(&data).is_err());
+        data.truncate(TEXT_LIMIT - 1);
+        data.push(b'y');
+        assert_eq!(read_output(data.as_slice()).await.unwrap(), data);
     }
 }

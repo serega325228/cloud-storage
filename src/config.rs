@@ -8,6 +8,11 @@ pub struct Config {
     pub database: String,
     pub root: PathBuf,
     pub max_upload: i64,
+    pub jwt_secret: String,
+    pub ai: Option<AiConfig>,
+}
+
+pub struct AiConfig {
     pub chat: Model,
     pub embeddings: Model,
     pub qdrant: String,
@@ -54,8 +59,8 @@ impl Model {
     }
 }
 
-impl Config {
-    pub fn load() -> Result<Self> {
+impl AiConfig {
+    fn load() -> Result<Self> {
         let collection = setting("QDRANT_COLLECTION", "storage_chunks");
         ensure!(
             !collection.is_empty()
@@ -64,6 +69,21 @@ impl Config {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
             "invalid QDRANT_COLLECTION"
         );
+        Ok(Self {
+            chat: Model::load("CHAT", "qwen2.5:3b")?,
+            embeddings: Model::load("EMBEDDING", "nomic-embed-text")?,
+            qdrant: endpoint("QDRANT_URL", "http://127.0.0.1:6333")?,
+            qdrant_key: secret("QDRANT_API_KEY"),
+            collection,
+        })
+    }
+}
+
+impl Config {
+    pub fn load() -> Result<Self> {
+        let ai_enabled: bool = setting("AI_ENABLED", "true")
+            .parse()
+            .context("AI_ENABLED must be true or false")?;
         let max_upload = setting("MAX_UPLOAD_BYTES", "10737418240")
             .parse()
             .context("invalid MAX_UPLOAD_BYTES")?;
@@ -76,11 +96,9 @@ impl Config {
                 .context("set DATABASE_URL to a PostgreSQL database")?,
             root: setting("STORAGE_ROOT", "data").into(),
             max_upload,
-            chat: Model::load("CHAT", "qwen2.5:3b")?,
-            embeddings: Model::load("EMBEDDING", "nomic-embed-text")?,
-            qdrant: endpoint("QDRANT_URL", "http://127.0.0.1:6333")?,
-            qdrant_key: secret("QDRANT_API_KEY"),
-            collection,
+            jwt_secret: env::var("JWT_SECRET")
+                .context("set JWT_SECRET to a private random secret")?,
+            ai: ai_enabled.then(AiConfig::load).transpose()?,
         })
     }
 }

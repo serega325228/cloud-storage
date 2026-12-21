@@ -1,15 +1,27 @@
+-- One snapshot for an empty development database. The API never migrates it.
 CREATE TABLE users (
     id uuid PRIMARY KEY,
     username text UNIQUE NOT NULL,
     password_hash text NOT NULL
 );
 
-CREATE TABLE sessions (
-    token_hash bytea PRIMARY KEY,
+CREATE TABLE refresh_sessions (
+    id uuid PRIMARY KEY,
     user_id uuid NOT NULL REFERENCES users ON DELETE CASCADE,
+    created_at timestamptz NOT NULL DEFAULT now(),
     expires_at timestamptz NOT NULL DEFAULT now() + interval '30 days'
 );
-CREATE INDEX sessions_expiry ON sessions(expires_at);
+CREATE INDEX refresh_sessions_expiry ON refresh_sessions(expires_at);
+CREATE INDEX refresh_sessions_user ON refresh_sessions(user_id);
+
+-- Keep spent hashes until the session expires to detect replay of any ancestor.
+CREATE TABLE refresh_tokens (
+    token_hash bytea PRIMARY KEY,
+    session_id uuid NOT NULL REFERENCES refresh_sessions ON DELETE CASCADE,
+    used_at timestamptz
+);
+CREATE INDEX refresh_tokens_session ON refresh_tokens(session_id);
+CREATE UNIQUE INDEX refresh_tokens_active ON refresh_tokens(session_id) WHERE used_at IS NULL;
 
 CREATE TABLE nodes (
     id uuid PRIMARY KEY,
@@ -69,6 +81,7 @@ $$;
 -- Removing a node revokes access immediately, even when disk/Qdrant is offline.
 CREATE TABLE purge_queue (
     file_id uuid PRIMARY KEY,
+    payload boolean NOT NULL DEFAULT true,
     vectors boolean NOT NULL,
     retry_at timestamptz NOT NULL DEFAULT now()
 );

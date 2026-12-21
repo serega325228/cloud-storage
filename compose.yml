@@ -9,8 +9,9 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set a URL-safe POSTGRES_PASSWORD in .env}
     volumes:
       - db:/var/lib/postgresql/data
+      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
     healthcheck:
-      test: [CMD-SHELL, pg_isready -U storage -d storage]
+      test: [CMD-SHELL, pg_isready -U storage -d storage -h 127.0.0.1]
       interval: 3s
       timeout: 3s
       retries: 20
@@ -22,6 +23,22 @@ services:
       QDRANT__TELEMETRY_DISABLED: "true"
     volumes:
       - vectors:/qdrant/storage
+
+  embeddings:
+    profiles: [local-ai, local-embeddings]
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: models.Dockerfile
+      target: embeddings
+
+  chat:
+    profiles: [local-ai, local-chat]
+    restart: unless-stopped
+    build:
+      context: .
+      dockerfile: models.Dockerfile
+      target: chat
 
   api:
     build:
@@ -42,15 +59,17 @@ services:
       - host.docker.internal:host-gateway
     environment:
       DATABASE_URL: postgresql://storage:${POSTGRES_PASSWORD}@postgres/storage
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET to a private random secret in .env}
+      AI_ENABLED: ${AI_ENABLED:-true}
       MAX_UPLOAD_BYTES: ${MAX_UPLOAD_BYTES:-10737418240}
       QDRANT_URL: http://qdrant:6333
       QDRANT_COLLECTION: ${QDRANT_COLLECTION:-storage_chunks}
-      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-http://host.docker.internal:11434/v1}
+      EMBEDDING_BASE_URL: ${EMBEDDING_BASE_URL:-http://embeddings:8080/v1}
       EMBEDDING_API_KEY: ${EMBEDDING_API_KEY:-}
-      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-nomic-embed-text}
-      CHAT_BASE_URL: ${CHAT_BASE_URL:-http://host.docker.internal:11434/v1}
+      EMBEDDING_MODEL: ${EMBEDDING_MODEL:-bge-small}
+      CHAT_BASE_URL: ${CHAT_BASE_URL:-http://chat:8080/v1}
       CHAT_API_KEY: ${CHAT_API_KEY:-}
-      CHAT_MODEL: ${CHAT_MODEL:-qwen2.5:3b}
+      CHAT_MODEL: ${CHAT_MODEL:-qwen}
       OCR_LANG: ${OCR_LANG:-eng}
 
 volumes:

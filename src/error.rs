@@ -25,6 +25,8 @@ pub enum ServiceError {
     Checksum,
     #[error("too many concurrent login attempts")]
     Busy,
+    #[error("AI is disabled on this server")]
+    AiDisabled,
     #[error("provider failure: {0}")]
     Provider(anyhow::Error),
     #[error(transparent)]
@@ -48,6 +50,7 @@ impl IntoResponse for ServiceError {
             TooLarge => StatusCode::PAYLOAD_TOO_LARGE,
             Checksum => StatusCode::UNPROCESSABLE_ENTITY,
             Busy => StatusCode::TOO_MANY_REQUESTS,
+            AiDisabled => StatusCode::SERVICE_UNAVAILABLE,
             Provider(_) => StatusCode::BAD_GATEWAY,
             Storage(TusError::LockConflict(_) | TusError::LockTimeout(_)) => StatusCode::CONFLICT,
             Storage(e) => e.status_code(),
@@ -60,7 +63,7 @@ impl IntoResponse for ServiceError {
             }
             Database(_) | Io(_) | Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
-        let message = if status.is_server_error() {
+        let message = if status.is_server_error() && !matches!(self, AiDisabled) {
             eprintln!("request failed: {self}");
             status
                 .canonical_reason()

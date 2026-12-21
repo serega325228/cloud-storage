@@ -1,4 +1,4 @@
-use std::sync::Arc;
+use std::{net::SocketAddr, sync::Arc};
 
 use axum::{
     Router,
@@ -29,19 +29,25 @@ async fn health(State(state): State<Shared>) -> Result<StatusCode> {
 
 pub async fn run() -> anyhow::Result<()> {
     let config = Config::load()?;
+    let tokens = auth::Tokens::new(&config.jwt_secret)?;
     let pool = db::get_pool(&config.database).await?;
-    db::migrate(&pool).await?;
     let storage = Storage::new(config.root, config.max_upload).await?;
     let state = Arc::new(AppState {
         pool,
         storage,
-        rag: Rag::new(
-            config.embeddings,
-            config.chat,
-            config.qdrant,
-            config.collection,
-            config.qdrant_key,
-        )?,
+        tokens,
+        rag: config
+            .ai
+            .map(|ai| {
+                Rag::new(
+                    ai.embeddings,
+                    ai.chat,
+                    ai.qdrant,
+                    ai.collection,
+                    ai.qdrant_key,
+                )
+            })
+            .transpose()?,
         work: Notify::new(),
         password_slots: Arc::new(Semaphore::new(4)),
     });
@@ -51,13 +57,15 @@ pub async fn run() -> anyhow::Result<()> {
         .merge(files::routes())
         .merge(rag::routes())
         .layer(DefaultBodyLimit::max(64 * 1024))
-        .with_state(state.clone());
+        .with_state(state.clone())
+        .into_make_service_with_connect_info::<SocketAddr>();
     let listener = TcpListener::bind(config.bind).await?;
     eprintln!("listening on {}", listener.local_addr()?);
-    let worker = tokio::spawn(rag::worker(state));
+    let worker = tokio::spawn(rag::worker(state.clone()));
     tokio::select! {
         result = axum::serve(listener, app).into_future() => result?,
         result = worker => result?,
+        () = db::expire_sessions(&state.pool) => (),
     }
     Ok(())
 }

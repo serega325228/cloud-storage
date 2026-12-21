@@ -19,6 +19,7 @@ use crate::{
     extract,
     state::Shared,
 };
+pub(crate) use models::MAX_INDEX_BYTES;
 use models::{Edit, NewFile, NewFolder, Node, validate_index, validate_name, visible};
 
 pub fn routes() -> Router<Shared> {
@@ -47,8 +48,16 @@ struct Suggestion {
     name: String,
 }
 
-async fn index_method(_user: User, Query(query): Query<Suggestion>) -> Json<Value> {
-    Json(json!({"index_method": extract::method(&query.name)}))
+async fn index_method(
+    State(state): State<Shared>,
+    _user: User,
+    Query(query): Query<Suggestion>,
+) -> Json<Value> {
+    let method = state
+        .rag
+        .as_ref()
+        .and_then(|_| extract::method(&query.name));
+    Json(json!({"index_method": method}))
 }
 
 #[derive(Deserialize)]
@@ -135,6 +144,7 @@ async fn create_file(
     }
     let method = extract::method(&input.name);
     if input.index {
+        state.rag()?;
         validate_index(method, input.size)?;
     }
     let mut tx = state.pool.begin().await?;
@@ -258,6 +268,7 @@ async fn queue_index(
     user: User,
     Path(id): Path<Uuid>,
 ) -> Result<StatusCode> {
+    state.rag()?;
     let mut tx = state.pool.begin().await?;
     let node: Node = sqlx::query_as(
         "SELECT * FROM nodes WHERE id = $1 AND owner_id = $2 AND kind = 'file' FOR UPDATE",

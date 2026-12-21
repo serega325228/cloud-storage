@@ -1,17 +1,30 @@
 name: cloud-storage-integration
+
+x-postgres: &postgres
+  image: postgres:16-alpine
+  environment:
+    POSTGRES_DB: integration
+    POSTGRES_PASSWORD: integration
+  volumes:
+    - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
+  tmpfs:
+    - /var/lib/postgresql/data
+  healthcheck:
+    test: [CMD-SHELL, pg_isready -U postgres -d integration -h 127.0.0.1]
+    interval: 1s
+    timeout: 3s
+    retries: 30
+
+x-api: &api
+  build:
+    context: .
+    additional_contexts:
+      fileloft: ../fileloft
+  tmpfs:
+    - /data:uid=10001,gid=10001,mode=0700
+
 services:
-  postgres:
-    image: postgres:16-alpine
-    environment:
-      POSTGRES_DB: integration
-      POSTGRES_PASSWORD: integration
-    tmpfs:
-      - /var/lib/postgresql/data
-    healthcheck:
-      test: [CMD-SHELL, pg_isready -U postgres -d integration -h 127.0.0.1]
-      interval: 1s
-      timeout: 3s
-      retries: 30
+  postgres: *postgres
 
   qdrant:
     image: qdrant/qdrant:v1.15.5
@@ -22,34 +35,58 @@ services:
 
   embeddings:
     build:
-      context: tests
+      context: .
       dockerfile: models.Dockerfile
       target: embeddings
+    environment:
+      LLAMA_API_KEY: &embedding-key integration-embeddings-only
 
   chat:
     build:
-      context: tests
+      context: .
       dockerfile: models.Dockerfile
       target: chat
+    environment:
+      LLAMA_API_KEY: &chat-key integration-chat-only
 
   api:
-    build:
-      context: .
-      additional_contexts:
-        fileloft: ../fileloft
+    <<: *api
     depends_on:
       postgres:
         condition: service_healthy
     environment:
       DATABASE_URL: postgresql://postgres:integration@postgres/integration
+      JWT_SECRET: integration-only-private-disposable-signing-key
       QDRANT_URL: http://qdrant:6333
       EMBEDDING_BASE_URL: http://embeddings:8080/v1
       EMBEDDING_MODEL: bge-small
+      EMBEDDING_API_KEY: *embedding-key
       CHAT_BASE_URL: http://chat:8080/v1
       CHAT_MODEL: qwen
-    tmpfs:
-      - /data:uid=10001,gid=10001,mode=0700
+      CHAT_API_KEY: *chat-key
+
+  offline-db:
+    <<: *postgres
+    networks: [offline]
+
+  storage-only:
+    <<: *api
+    networks: [offline]
+    depends_on:
+      offline-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:integration@offline-db/integration
+      JWT_SECRET: offline-integration-only-private-disposable-key
+      AI_ENABLED: "false"
 
   integration:
     build: tests
-    depends_on: [api, qdrant, embeddings, chat]
+    networks: [default, offline]
+    depends_on: [api, qdrant, embeddings, chat, storage-only]
+
+networks:
+  default:
+    internal: true
+  offline:
+    internal: true

@@ -3,9 +3,14 @@ import hashlib
 import json
 import secrets
 import time
+from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection, HTTPException
+from http.cookies import SimpleCookie
 from io import BytesIO
+from threading import Barrier
+from zipfile import ZipFile
 
+import psycopg2
 from docx import Document
 from PIL import Image, ImageDraw, ImageFont
 from reportlab.pdfgen.canvas import Canvas
@@ -21,6 +26,7 @@ def wait_for_services():
     deadline = time.monotonic() + 120
     for host, path in (
         ("api:3000", "/health"),
+        ("storage-only:3000", "/health"),
         ("qdrant:6333", "/readyz"),
         ("embeddings:8080", "/health"),
         ("chat:8080", "/health"),
@@ -44,8 +50,9 @@ def wait_for_services():
 
 
 class Client:
-    def __init__(self, token=None):
+    def __init__(self, token=None, host="api"):
         self.token = token
+        self.host = host
 
     def request(self, method, path, body=None, *, status=200, **headers):
         if self.token:
@@ -56,7 +63,7 @@ class Client:
         elif isinstance(body, bytes):
             headers["Content-Type"] = "application/octet-stream"
 
-        connection = HTTPConnection("api", 3000, timeout=180)
+        connection = HTTPConnection(self.host, 3000, timeout=180)
         try:
             connection.request(method, path, body, headers)
             response = connection.getresponse()
@@ -78,16 +85,123 @@ class Client:
 
 def register(guest, username):
     credentials = {"username": username, "password": secrets.token_hex(16)}
-    session = guest.post("/auth/register", CREATED, **credentials)
-    assert session["username"] == username and session["user_id"] and session["token"]
-    client = Client(session["token"])
+    session = guest.post("/auth/register", 201, **credentials)
+    assert session["username"] == username and session["user_id"]
+    assert session["token_type"] == "Bearer" and session["expires_in"] == 600
+    client = Client(session["access_token"], guest.host)
     client.request("POST", "/auth/logout", status=204)
     client.request("GET", "/nodes", status=401)
+    guest.request("POST", "/auth/refresh", {"refresh_token": session["refresh_token"]}, status=401)
     guest.request("POST", "/auth/login", {**credentials, "password": "wrong-password"}, status=401)
     login = guest.post("/auth/login", **credentials)
     assert login["username"] == username and login["user_id"] == session["user_id"]
-    assert login["token"] and login["token"] != session["token"]
-    return Client(login["token"]), login["user_id"]
+    assert login["access_token"] != session["access_token"]
+    return Client(login["access_token"], guest.host), login["user_id"], credentials
+
+
+def check_tokens(guest, owner, reader, credentials):
+    current, = owner.get("/auth/sessions")
+    assert current["current"]
+    assert set(current) == {"session_id", "current", "created_at", "expires_at"}
+    reader.request("DELETE", "/auth/sessions/" + current["session_id"], status=404)
+    device = guest.post("/auth/login", **credentials)
+    token = device["access_token"]
+    # Neither a modified signature nor a refresh token authenticates a file request.
+    prefix, signature = token.rsplit(".", 1)
+    wrong = "A" if signature[0] != "A" else "B"
+    Client(prefix + "." + wrong + signature[1:]).request("GET", "/nodes", status=401)
+    Client(device["refresh_token"]).request("GET", "/nodes", status=401)
+    guest.request("POST", "/auth/refresh", {"refresh_token": token}, status=401)
+
+    first = guest.post("/auth/refresh", refresh_token=device["refresh_token"])
+    second = guest.post("/auth/refresh", refresh_token=first["refresh_token"])
+    assert second["session_id"] == first["session_id"] == device["session_id"]
+    assert len({pair["refresh_token"] for pair in (device, first, second)}) == 3
+    assert len({pair["access_token"] for pair in (device, first, second)}) == 3
+    rotated = Client(second["access_token"])
+    assert {s["session_id"] for s in rotated.get("/auth/sessions")} == {
+        current["session_id"], device["session_id"]
+    }
+    # Even replay of an older ancestor must invalidate this family, not the user.
+    guest.request("POST", "/auth/refresh", {"refresh_token": device["refresh_token"]}, status=401)
+    rotated.request("GET", "/nodes", status=401)
+    guest.request("POST", "/auth/refresh", {"refresh_token": second["refresh_token"]}, status=401)
+    assert owner.get("/auth/sessions") == [current]
+
+    device = guest.post("/auth/login", **credentials)
+    owner.request("DELETE", "/auth/sessions/" + device["session_id"], status=204)
+    Client(device["access_token"]).request("GET", "/nodes", status=401)
+    guest.request("POST", "/auth/refresh", {"refresh_token": device["refresh_token"]}, status=401)
+
+    pair = guest.post("/auth/login", **credentials)
+    barrier = Barrier(2)
+
+    def rotate():
+        barrier.wait(timeout=5)
+        return guest.post("/auth/refresh", (200, 401), refresh_token=pair["refresh_token"])
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(rotate) for _ in range(2)]
+        replies = [future.result() for future in futures]
+        winner, = [reply for reply in replies if "access_token" in reply]
+    Client(winner["access_token"]).request("GET", "/nodes", status=401)
+    assert owner.get("/auth/sessions") == [current]
+
+
+def check_expiry(guest, owner, credentials):
+    device = guest.post("/auth/login", **credentials)
+    rotated = guest.post("/auth/refresh", refresh_token=device["refresh_token"])
+    with psycopg2.connect(host="postgres", dbname="integration", user="postgres",
+                          password="integration") as db, db.cursor() as cursor:
+        cursor.execute("""
+            SELECT token_hash, used_at IS NOT NULL, expires_at - created_at
+            FROM refresh_tokens t JOIN refresh_sessions s ON s.id = t.session_id
+            WHERE session_id = %s ORDER BY used_at NULLS LAST
+        """, (device["session_id"],))
+        rows = cursor.fetchall()
+        assert len(rows) == 2
+        for (digest, spent, duration), pair in zip(rows, (device, rotated)):
+            assert bytes(digest) == hashlib.sha256(pair["refresh_token"].encode()).digest()
+            assert spent == (pair == device)
+            assert duration.total_seconds() == 30 * 86400
+        # Expire only this disposable device while its access JWT is still valid.
+        cursor.execute("UPDATE refresh_sessions SET expires_at = now() WHERE id = %s",
+                       (device["session_id"],))
+    Client(rotated["access_token"]).request("GET", "/nodes", status=401)
+    guest.request("POST", "/auth/refresh", {"refresh_token": rotated["refresh_token"]}, status=401)
+    assert all(s["session_id"] != device["session_id"] for s in owner.get("/auth/sessions"))
+
+
+def check_browser(guest, credentials):
+    mode = {"X-Refresh-Mode": "cookie"}
+    headers, raw = guest.request("POST", "/auth/login", credentials, **mode)
+    reply = json.loads(raw)
+    assert "refresh_token" not in reply and "no-store" in headers["Cache-Control"]
+    cookie = SimpleCookie(headers["Set-Cookie"])["refresh_token"]
+    assert cookie["httponly"] and cookie["secure"] and cookie["path"] == "/auth"
+    assert cookie["samesite"].lower() == "strict"
+    value = f"{cookie.key}={cookie.value}"
+    guest.request("POST", "/auth/refresh", {}, status=401, Cookie=value)
+    guest.request("POST", "/auth/refresh", {"refresh_token": cookie.value},
+                  status=400, Cookie=value, **mode)
+    headers, raw = guest.request("POST", "/auth/refresh", {}, Cookie=value, **mode)
+    renewed = json.loads(raw)
+    replacement = SimpleCookie(headers["Set-Cookie"])["refresh_token"]
+    assert cookie.value != replacement.value and "refresh_token" not in renewed
+    headers, _ = Client(renewed["access_token"]).request("POST", "/auth/logout", status=204)
+    assert not SimpleCookie(headers["Set-Cookie"])["refresh_token"].value
+    guest.request("POST", "/auth/refresh", {}, status=401,
+                  Cookie=f"{cookie.key}={replacement.value}", **mode)
+
+
+def check_rate_limit(guest):
+    # Invalid names fail cheaply. Spoofed forwarding headers cannot reset quotas.
+    for i in range(25):
+        headers, _ = guest.request("POST", "/auth/register", {"username": "/", "password": "bad"},
+                                   status=(400, 429), **{"X-Forwarded-For": f"192.0.2.{i}"})
+        if headers.get("Retry-After"):
+            return
+    raise AssertionError("registration rate limit did not send Retry-After")
 
 
 def children(client, parent=None):
@@ -156,7 +270,9 @@ def fixture(extension, sentence):
     output = BytesIO()
     if extension == "docx":
         doc = Document()
-        doc.add_paragraph(sentence)
+        paragraph = doc.add_paragraph()
+        paragraph.add_run(sentence[:7]).bold = True
+        paragraph.add_run(sentence[7:] + " Café & 世界")
         doc.save(output)
     elif extension == "pdf":
         page = Canvas(output)
@@ -232,7 +348,10 @@ def check_indexing(owner, folder):
         for node, marker in batch:
             file_id = node["id"]
             wait_ready(owner, file_id)
-            check_hits(owner.post("/search", query=QUERY, file_id=file_id), node, marker)
+            hits = owner.post("/search", query=QUERY, file_id=file_id)
+            check_hits(hits, node, marker)
+            if node["name"].endswith(".docx"):
+                assert any("Café & 世界" in hit["text"] for hit in hits), hits
             print(f"Indexed and retrieved {node['name']}")
 
     node, marker, data = shared
@@ -240,6 +359,60 @@ def check_indexing(owner, folder):
     wait_ready(owner, node["id"])
     check_hits(owner.post("/search", query=QUERY, file_id=node["id"]), node, marker)
     return node, marker, data
+
+
+def check_index_edges(owner):
+    content = ("A gardener planted flowers at noon. " * 64 +
+               "The telescope records the rings of Saturn. " * 17).encode()
+    node = owner.post("/files", CREATED, name="long.txt", size=len(content), index=True)
+    file_id = node["id"]
+    chunk(owner, f"/files/{file_id}/content", 0, content)
+    wait_ready(owner, file_id)
+    hits = owner.post("/search", query="What does the telescope record?", file_id=file_id, limit=20)
+    assert len(hits) > 4 and "Saturn" in hits[0]["text"], hits
+    assert any("gardener" in hit["text"] for hit in hits)
+
+    wrong = BytesIO()
+    with ZipFile(wrong, "w") as archive:
+        archive.writestr("../word/document.xml", "<t>unrelated</t>")
+    for name, data in (
+        ("broken.docx", wrong.getvalue()),
+        ("not_an_image.png", b"/data/something-else.png\n"),
+        ("blank.txt", b" \t   \n "),
+        ("oversize.txt", b"x" * (1024 * 1024 + 1)),
+    ):
+        node = owner.post("/files", CREATED, name=name, size=len(data), index=True)
+        path = f"/files/{node['id']}/content"
+        chunk(owner, path, 0, data)
+        deadline = time.monotonic() + 90
+        while True:
+            status = owner.get(f"/nodes/{node['id']}")["index_status"]
+            if status == "failed":
+                break
+            assert status in ("queued", "processing") and time.monotonic() < deadline, (name, status)
+            time.sleep(0.2)
+        assert owner.request("GET", path)[1] == data
+        assert owner.post("/search", query=QUERY, file_id=node["id"]) == []
+    print("Batched embeddings and extraction error handling passed")
+
+
+def check_storage_only():
+    guest = Client(host="storage-only")
+    client, _, _ = register(guest, "offline-" + secrets.token_hex(6))
+    assert client.get("/files/index-method?name=image.png")["index_method"] is None
+    data = b"Store without AI"
+    fields = {"name": "offline.txt", "size": len(data)}
+    client.request("POST", "/files", {**fields, "index": True}, status=503)
+    node = client.post("/files", CREATED, **fields)
+    path = f"/files/{node['id']}/content"
+    chunk(client, path, 0, data)
+    assert client.request("GET", path)[1] == data
+    client.request("POST", f"/files/{node['id']}/index", status=503)
+    for endpoint in ("/search", "/chat"):
+        client.request("POST", endpoint, {"query": QUERY}, status=503)
+    client.request("DELETE", f"/nodes/{node['id']}", status=204)
+    client.request("GET", path, status=404)
+    print("Network-isolated storage without AI passed")
 
 
 def hidden(reader, file_id):
@@ -312,10 +485,14 @@ def main():
     guest.request("GET", "/nodes", status=401)
     suffix = secrets.token_hex(5)
     owner_name, reader_name = "a" + suffix, "b" + suffix
-    owner, owner_id = register(guest, owner_name)
-    reader, reader_id = register(guest, reader_name)
+    owner, owner_id, credentials = register(guest, owner_name)
+    reader, reader_id, _ = register(guest, reader_name)
     assert owner_id != reader_id
-    print("Authentication passed")
+    check_tokens(guest, owner, reader, credentials)
+    check_expiry(guest, owner, credentials)
+    check_browser(guest, credentials)
+    print("Authentication, token rotation, replay, device revocation and cookie mode passed")
+    check_storage_only()
 
     folder = owner.post("/folders", CREATED, name="notes")
     root = folder["id"]
@@ -331,12 +508,15 @@ def main():
     print("Folder operations and resumable binary transfers passed")
 
     shared = check_indexing(owner, nested)
+    check_index_edges(owner)
     grantee = {"user_id": reader_id, "username": reader_name}
     check_sharing(owner, reader, owner_name, grantee, root, nested, shared)
     for node_id in (shared[0]["id"], nested, root):
         owner.request("DELETE", f"/nodes/{node_id}", status=UPDATED)
         owner.request("GET", f"/nodes/{node_id}", status=404)
     print("Direct and inherited access, revocation, search and chat passed")
+    check_rate_limit(guest)
+    print("Rate limiting passed")
 
 
 if __name__ == "__main__":

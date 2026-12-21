@@ -2,17 +2,14 @@ mod index;
 mod inference;
 mod vectors;
 
-use std::time::Duration;
-
 use axum::{Json, Router, extract::State, routing::post};
-use reqwest::{Client, redirect::Policy};
+use rig::providers::openai::wire;
 use serde::{Deserialize, Serialize};
 use sqlx::{FromRow, PgPool};
 use uuid::Uuid;
 
 use crate::{
     auth::User,
-    config::Model,
     error::{Result, ServiceError as Error},
     state::Shared,
 };
@@ -21,33 +18,9 @@ use inference::Turn;
 use vectors::Vectors;
 
 pub struct Rag {
-    http: Client,
-    embeddings: Model,
-    chat: Model,
+    embeddings: rig::Model<wire::Embeddings>,
+    chat: rig::Model<wire::Chat>,
     vectors: Vectors,
-}
-
-impl Rag {
-    pub fn new(
-        embeddings: Model,
-        chat: Model,
-        qdrant: String,
-        collection: String,
-        key: Option<String>,
-    ) -> anyhow::Result<Self> {
-        let http = Client::builder()
-            .connect_timeout(Duration::from_secs(5))
-            .timeout(Duration::from_secs(120))
-            .redirect(Policy::none())
-            .build()?;
-        let vectors = Vectors::new(http.clone(), qdrant, collection, key);
-        Ok(Self {
-            http,
-            embeddings,
-            chat,
-            vectors,
-        })
-    }
 }
 
 pub fn routes() -> Router<Shared> {
@@ -109,6 +82,7 @@ async fn versions(pool: &PgPool, user: Uuid, file: Option<Uuid>) -> Result<Vec<U
 }
 
 async fn retrieve(state: &Shared, user: Uuid, query: &Query) -> Result<Vec<Hit>> {
+    let rag = state.rag()?;
     let limit = query.limit.unwrap_or(5);
     if !(1..=20).contains(&limit) || query.query.trim().is_empty() || query.query.len() > 4096 {
         return Err(Error::Invalid(
@@ -119,12 +93,7 @@ async fn retrieve(state: &Shared, user: Uuid, query: &Query) -> Result<Vec<Hit>>
     if allowed.is_empty() {
         return Ok(Vec::new());
     }
-    let rag = &state.rag;
-    let vector = rag
-        .embeddings
-        .embed(&rag.http, &[&query.query])
-        .await
-        .map_err(Error::Provider)?;
+    let vector = rag.embed(&[&query.query]).await.map_err(Error::Provider)?;
     let points = rag
         .vectors
         .query(&vector[0], &allowed, limit)
@@ -161,6 +130,7 @@ async fn chat(
     user: User,
     Json(input): Json<Chat>,
 ) -> Result<Json<Reply>> {
+    let rag = state.rag()?;
     if input.history.len() > 8
         || input
             .history
@@ -170,10 +140,8 @@ async fn chat(
         return Err(Error::Invalid("maximum 8 history turns of 4096 bytes each"));
     }
     let sources = retrieve(&state, user.id, &input.query).await?;
-    let rag = &state.rag;
     let answer = rag
-        .chat
-        .answer(&rag.http, &input.query.query, &input.history, &sources)
+        .answer(&input.query.query, input.history, &sources)
         .await
         .map_err(Error::Provider)?;
     if !sources.is_empty() {
