@@ -24,6 +24,7 @@ use tower_governor::{
     GovernorLayer, governor::GovernorConfigBuilder, key_extractor::PeerIpKeyExtractor,
 };
 use transport::RefreshMode;
+use unicode_segmentation::UnicodeSegmentation;
 use uuid::Uuid;
 
 use crate::{
@@ -99,7 +100,7 @@ struct Credentials {
 }
 
 impl Credentials {
-    fn validate(mut self) -> Result<Self> {
+    fn validate(mut self, registering: bool) -> Result<Self> {
         if !(3..=64).contains(&self.username.len())
             || !self
                 .username
@@ -110,8 +111,11 @@ impl Credentials {
                 "username must be 3-64 letters, digits, dot, dash or underscore",
             ));
         }
-        if !(12..=1024).contains(&self.password.len()) {
-            return Err(Error::Invalid("password must be 12-1024 bytes"));
+        // Existing accounts may have reached the former byte minimum with fewer
+        // characters. Apply the new minimum only when creating an account.
+        let length = self.password.graphemes(true).take(1025).count();
+        if length == 0 || length > 1024 || (registering && length < 12) {
+            return Err(Error::Invalid("password must be 12-1024 characters"));
         }
         self.username.make_ascii_lowercase();
         Ok(self)
@@ -195,7 +199,7 @@ async fn register(
     mode: RefreshMode,
     Json(credentials): Json<Credentials>,
 ) -> Result<(StatusCode, Response)> {
-    let Credentials { username, password } = credentials.validate()?;
+    let Credentials { username, password } = credentials.validate(true)?;
     let hash = password_job(&state, move || password_hash(&password)).await?;
     let id = Uuid::new_v4();
     let mut tx = state.pool.begin().await?;
@@ -214,8 +218,9 @@ async fn login(
     mode: RefreshMode,
     Json(credentials): Json<Credentials>,
 ) -> Result<Response> {
-    let Credentials { username, password } =
-        credentials.validate().map_err(|_| Error::Unauthorized)?;
+    let Credentials { username, password } = credentials
+        .validate(false)
+        .map_err(|_| Error::Unauthorized)?;
     let account: Option<(Uuid, String)> =
         sqlx::query_as("SELECT id, password_hash FROM users WHERE username = $1")
             .bind(&username)
@@ -342,15 +347,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn credentials_normalize_ascii_and_enforce_byte_limits() {
+    fn registration_normalizes_usernames_and_counts_visible_characters() {
         let validate = |username: &str, password: String| {
             Credentials {
                 username: username.into(),
                 password,
             }
-            .validate()
+            .validate(true)
         };
-        let valid = validate("ABC_1.-", "é".repeat(6)).unwrap();
+        let valid = validate("ABC_1.-", "é".repeat(12)).unwrap();
         assert_eq!(valid.username, "abc_1.-");
         assert!(validate(&"a".repeat(64), "a".repeat(1024)).is_ok());
         assert!(validate(&"a".repeat(65), "a".repeat(12)).is_err());
@@ -358,6 +363,19 @@ mod tests {
             assert!(validate(name, "a".repeat(12)).is_err());
         }
         assert!(validate("abc", "a".repeat(11)).is_err());
-        assert!(validate("abc", "é".repeat(513)).is_err());
+        assert!(validate("abc", "é".repeat(6)).is_err());
+        assert!(validate("abc", "e\u{301}".repeat(11)).is_err());
+        assert!(validate("abc", "e\u{301}".repeat(12)).is_ok());
+        assert!(validate("abc", "界".repeat(1024)).is_ok());
+        assert!(validate("abc", "界".repeat(1025)).is_err());
+    }
+
+    #[test]
+    fn sign_in_preserves_legacy_multibyte_passwords() {
+        let credentials = Credentials {
+            username: "abc".into(),
+            password: "é".repeat(6),
+        };
+        assert_eq!(credentials.validate(false).unwrap().password, "é".repeat(6));
     }
 }

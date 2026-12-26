@@ -31,4 +31,5 @@ thiserror = "2.0.21"
 tokio = { version = "1.54.1", features = ["full"] }
 tokio-util = { version = "0.7", features = ["io"] }
 tower_governor = { version = "0.8", default-features = false, features = ["axum"] }
+unicode-segmentation = "1.14"
 uuid = { version = "1", features = ["v4", "serde"] }
