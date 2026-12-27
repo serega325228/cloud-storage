@@ -87,10 +87,7 @@ async fn index(state: &Shared, rag: &Rag, job: &Job) -> Result<()> {
     Ok(())
 }
 
-async fn process_one(state: &Shared) -> Result<bool> {
-    let Some(rag) = &state.rag else {
-        return Ok(false);
-    };
+async fn process_one(state: &Shared, rag: &Rag) -> Result<bool> {
     // The lease outlasts the job deadline. A process crash leaves a recoverable
     // job in PostgreSQL, not a forever-running task in an in-memory queue.
     let job: Option<Job> = sqlx::query_as(
@@ -123,10 +120,7 @@ async fn process_one(state: &Shared) -> Result<bool> {
     Ok(true)
 }
 
-async fn purge_vectors(state: &Shared) -> Result<bool> {
-    let Some(rag) = &state.rag else {
-        return Ok(false);
-    };
+async fn purge_vectors(state: &Shared, rag: &Rag) -> Result<bool> {
     let pending: Option<Uuid> = sqlx::query_scalar(
         "UPDATE purge_queue SET retry_at = now() + interval '1 minute'
         WHERE file_id = (SELECT file_id FROM purge_queue WHERE NOT payload AND vectors AND retry_at <= now()
@@ -145,13 +139,73 @@ async fn purge_vectors(state: &Shared) -> Result<bool> {
     Ok(true)
 }
 
-pub async fn worker(state: Shared) {
+async fn purge_clone(state: &Shared, rag: &Rag) -> Result<bool> {
+    let pending: Option<(Uuid, Uuid, Vec<Uuid>, bool)> = sqlx::query_as(
+        "UPDATE copy_vector_cleanup SET retry_at = now() + interval '5 minutes'
+         WHERE version = (SELECT version FROM copy_vector_cleanup WHERE retry_at <= now()
+             ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+         RETURNING file_id, version, writing, first_pass",
+    )
+    .fetch_optional(&state.pool)
+    .await?;
+    let Some((file, version, mut writing, first)) = pending else {
+        return Ok(false);
+    };
+    // A disconnected request has no reliable deadline at a reverse proxy.
+    // Probe only its outstanding IDs with backoff; once observed they cannot
+    // be sent again (a lease is single-use, with no retries of a PUT).
+    let before = writing.len();
+    if before > 0 {
+        rag.vectors.unobserved(&mut writing).await?;
+    }
+    if first || writing.len() < before {
+        rag.vectors.clear_generation(file, version).await?;
+    }
+    if writing.is_empty() {
+        sqlx::query("DELETE FROM copy_vector_cleanup WHERE version=$1")
+            .bind(version)
+            .execute(&state.pool)
+            .await?;
+    } else {
+        sqlx::query(
+            "UPDATE copy_vector_cleanup SET writing=$2, first_pass=false,
+             retry_at=now()+make_interval(secs=>delay_seconds),
+             delay_seconds=least(delay_seconds*2,86400) WHERE version=$1",
+        )
+        .bind(version)
+        .bind(&writing)
+        .execute(&state.pool)
+        .await?;
+    }
+    Ok(true)
+}
+
+async fn cleanup_clones(state: &Shared, rag: &Rag) {
     loop {
-        let purged = purge_vectors(&state).await.unwrap_or_else(|_| {
+        match purge_clone(state, rag).await {
+            Ok(true) => continue,
+            Ok(false) => (),
+            Err(_) => eprintln!("copy vector cleanup failed"),
+        }
+        time::sleep(Duration::from_secs(5)).await;
+    }
+}
+
+pub async fn worker(state: Shared) {
+    let Some(rag) = &state.rag else {
+        return std::future::pending().await;
+    };
+    // Conversion can run for minutes; do not block recovery behind it.
+    tokio::join!(cleanup_clones(&state, rag), index_files(&state, rag));
+}
+
+async fn index_files(state: &Shared, rag: &Rag) {
+    loop {
+        let purged = purge_vectors(state, rag).await.unwrap_or_else(|_| {
             eprintln!("vector cleanup failed");
             false
         });
-        let indexed = process_one(&state).await.unwrap_or_else(|_| {
+        let indexed = process_one(state, rag).await.unwrap_or_else(|_| {
             eprintln!("index queue unavailable");
             false
         });

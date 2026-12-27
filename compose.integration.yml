@@ -5,8 +5,6 @@ x-postgres: &postgres
   environment:
     POSTGRES_DB: integration
     POSTGRES_PASSWORD: integration
-  volumes:
-    - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
   tmpfs:
     - /var/lib/postgresql/data
   healthcheck:
@@ -64,9 +62,25 @@ services:
       EMBEDDING_BASE_URL: http://embeddings:8080/v1
       EMBEDDING_MODEL: bge-small
       EMBEDDING_API_KEY: *embedding-key
-      CHAT_BASE_URL: http://chat:8080/v1
+      CHAT_BASE_URL: http://integration:8080/v1
+      CHAT_CONTEXT_TOKENS: 8192
       CHAT_MODEL: qwen
       CHAT_API_KEY: *chat-key
+
+  no-links-db:
+    <<: *postgres
+    networks: [offline]
+
+  no-links:
+    <<: *api
+    networks: [offline]
+    depends_on:
+      no-links-db:
+        condition: service_healthy
+    environment:
+      DATABASE_URL: postgresql://postgres:integration@no-links-db/integration
+      JWT_SECRET: no-links-disposable-integration-signing-key
+      AI_ENABLED: "false"
 
   offline-db:
     <<: *postgres
@@ -117,6 +131,8 @@ services:
     depends_on:
       downloads:
         condition: service_healthy
+      no-links:
+        condition: service_started
       qdrant:
         condition: service_started
       embeddings:

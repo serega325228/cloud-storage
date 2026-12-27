@@ -24,18 +24,22 @@ fn default_limit() -> usize {
 impl Input {
     fn validate(&mut self) -> Result<()> {
         validate(&self.query, self.limit)?;
-        if !(1..=100).contains(&self.node_ids.len()) {
-            return Err(Error::Invalid("expected 1-100 node IDs"));
-        }
-        self.node_ids.sort_unstable();
-        if self.node_ids.windows(2).any(|pair| pair[0] == pair[1]) {
-            return Err(Error::Invalid("expected distinct node IDs"));
-        }
-        Ok(())
+        validate_roots(&mut self.node_ids)
     }
 }
 
-enum Keys {
+pub(super) fn validate_roots(roots: &mut [Uuid]) -> Result<()> {
+    if !(1..=100).contains(&roots.len()) {
+        return Err(Error::Invalid("expected 1-100 node IDs"));
+    }
+    roots.sort_unstable();
+    if roots.windows(2).any(|pair| pair[0] == pair[1]) {
+        return Err(Error::Invalid("expected distinct node IDs"));
+    }
+    Ok(())
+}
+
+pub(super) enum Keys {
     Versions,
     Files,
 }
@@ -59,7 +63,7 @@ impl Scope {
     }
 }
 
-async fn resolve<'e>(
+pub(super) async fn resolve<'e>(
     db: impl PgExecutor<'e>,
     user: Uuid,
     roots: &[Uuid],

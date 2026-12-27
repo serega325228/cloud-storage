@@ -1,27 +1,44 @@
 import json
+from collections import Counter
 from concurrent.futures import ThreadPoolExecutor
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from threading import Event, Thread
-from uuid import uuid4
+from uuid import UUID, uuid4
 
 import psycopg2
 
+import chat
+
 
 PATH = "/search/scoped"
+V2 = "/v2/search"
 QUERY = "The heron flies across the lake at dawn."
 
 
 class VectorProxy(BaseHTTPRequestHandler):
-    """Forward real Qdrant requests, optionally pausing a scored response."""
+    """Forward real Qdrant requests, optionally pausing a score or an upsert."""
 
     gate = None
+    clone_gate = None
+
+    @classmethod
+    def pause_clone(cls, *, canceled=False):
+        received, release = Event(), Event()
+        cls.clone_gate = received, release, canceled
+        return received, release
 
     def log_message(self, *args):
         pass
 
     def forward(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        gate = self.clone_gate
+        canceled = False
+        if gate and self.command == "PUT" and self.path.endswith("/points?wait=true"):
+            received, release, canceled = gate
+            received.set()
+            assert release.wait(90), "copy mutation timed out"
         connection = HTTPConnection("qdrant", 6333, timeout=100)
         try:
             connection.request(self.command, self.path, body, {"Content-Type": "application/json"})
@@ -29,6 +46,12 @@ class VectorProxy(BaseHTTPRequestHandler):
             data = response.read()
         finally:
             connection.close()
+        if canceled:
+            # The worker already dropped its HTTP future. The late PUT must
+            # reach Qdrant, but there is no longer a recipient for its reply.
+            assert response.status == 200
+            self.close_connection = True
+            return
         gate = self.gate
         if gate and self.path.endswith("/points/query") and response.status == 200:
             assert json.loads(data)["result"]["points"]
@@ -49,10 +72,10 @@ def start_vector_proxy():
     Thread(target=proxy.serve_forever, daemon=True).start()
 
 
-def race(reader, roots, mutate, status=200):
+def race(reader, roots, mutate, status=200, *, path=PATH, **fields):
     scored, release = VectorProxy.gate = Event(), Event()
     with ThreadPoolExecutor(max_workers=1) as pool:
-        search = pool.submit(reader.post, PATH, status, query=QUERY, node_ids=roots)
+        search = pool.submit(reader.post, path, status, query=QUERY, node_ids=roots, **fields)
         try:
             assert scored.wait(60), "no scored response to pause"
             mutate()
@@ -64,6 +87,8 @@ def race(reader, roots, mutate, status=200):
 
 def check_disabled(client, file_id):
     client.request("POST", PATH, {"query": QUERY, "node_ids": [file_id]}, status=503)
+    client.request("POST", V2, {"query": QUERY, "node_ids": [file_id]}, status=503)
+    client.request("POST", "/v2/chat", {"query": QUERY, "file_id": file_id}, status=503)
 
 
 def check_expansion(owner, root):
@@ -77,12 +102,16 @@ def check_expansion(owner, root):
             FROM nodes CROSS JOIN generate_series(1, 4095) i WHERE id = %s
             RETURNING id
         """, (root,))
-        child = cursor.fetchone()[0]
+        children = [row[0] for row in cursor.fetchmany(99)]
         db.commit()
-        assert owner.post(PATH, query=QUERY, node_ids=[root, child]) == []
+        assert owner.post(PATH, query=QUERY, node_ids=[root, children[0]]) == []
+        assert owner.post(V2, query="é" * 2048, node_ids=[root, *children]) == {
+            "hits": [], "next_cursor": None,
+        }
         extra = owner.post("/folders", 201, name="overflow", parent_id=root)["id"]
         error = owner.post(PATH, 400, query=QUERY, node_ids=[root])
         assert error == {"error": "search scope too large"}
+        owner.request("POST", V2, {"query": QUERY, "node_ids": [root]}, status=400)
         owner.request("POST", PATH, {"query": QUERY, "node_ids": [root, str(uuid4())]}, status=404)
         owner.request("DELETE", f"/nodes/{extra}", status=204)
         cursor.execute("DELETE FROM nodes WHERE parent_id = %s", (root,))
@@ -168,3 +197,176 @@ def check_scoped(guest, owner, reader, grantee, chunk, wait_ready):
     for node in [first, second, excluded, unused, empty, nested, root, outside, long, boundary]:
         owner.request("DELETE", f"/nodes/{node}", status=204)
     print("Scoped ranking, expansion, concurrent moves, reindexing and revocation passed")
+
+
+def _pages(reader, **scope):
+    hits = []
+    seen = set()
+    fields = {"query": QUERY, **scope}
+    while True:
+        page = reader.post(V2, **fields)
+        assert set(page) == {"hits", "next_cursor"}
+        batch = page["hits"]
+        assert isinstance(batch, list) and 1 <= len(batch) <= 20
+        for hit in batch:
+            assert set(hit) == {"rank", "file_id", "name", "text", "score"}
+            assert hit["rank"] == len(hits) + 1
+            assert isinstance(hit["score"], (float, int))
+            assert not hits or hit["score"] <= hits[-1]["score"]
+            # Every passage in this fixture is unique within its file.
+            key = hit["file_id"], hit["text"]
+            assert key not in seen
+            seen.add(key)
+            hits.append(hit)
+        cursor = page["next_cursor"]
+        if cursor is None:
+            return hits
+        assert len(batch) == 20 and str(UUID(cursor)) == cursor
+        fields["cursor"] = cursor
+
+
+def _invalid_searches(guest, reader, root, file_id):
+    guest.request("POST", V2, {"query": QUERY}, status=401)
+    for fields in [
+        {"query": " "}, {"query": "é" * 2049}, {"limit": 1}, {"history": []},
+        {"extra": True}, {"node_ids": []}, {"node_ids": [root, root]},
+        {"node_ids": [str(uuid4()) for _ in range(101)]}, {"node_ids": ["bad"]},
+        {"file_id": file_id, "node_ids": [root]}, {"cursor": "not-a-uuid"},
+        {"file_id": None}, {"node_ids": None}, {"cursor": None},
+        *({"source_limit": value} for value in [None, 0, -1, 21, 1.5, True, "2"]),
+    ]:
+        reader.request("POST", V2, {"query": QUERY, **fields}, status=(400, 422))
+    reader.request("POST", V2, {"query": "a" * 65536}, status=413)
+    for fields in [{"node_ids": [root, str(uuid4())]}, {"file_id": root}]:
+        reader.request("POST", V2, {"query": QUERY, **fields}, status=404)
+
+
+def _check_cursors(owner, reader, root, nested, long, other, grantee, wait_ready):
+    def begin(**scope):
+        request = {"query": QUERY, **scope}
+        cursor = reader.post(V2, **request)["next_cursor"]
+        assert cursor
+        return {**request, "cursor": cursor}
+
+    request = begin(node_ids=[root], source_limit=2)
+    # Both accounts can read precisely the same subtree.
+    owner.request("POST", V2, request, status=409)
+    for changes in [
+        {"query": "Another question"}, {"node_ids": [nested]}, {"source_limit": 1},
+        {"cursor": str(uuid4())},
+    ]:
+        reader.request("POST", V2, {**request, **changes}, status=409)
+    reader.request("POST", V2, {**begin(file_id=long), "file_id": other}, status=409)
+
+    expired = begin(node_ids=[root])
+    with psycopg2.connect(host="postgres", dbname="integration", user="postgres",
+                          password="integration") as db, db.cursor() as cursor:
+        cursor.execute("""
+            UPDATE search_cursors SET expires_at = now() - interval '1 second'
+            WHERE id = %s
+        """, (expired["cursor"],))
+        assert cursor.rowcount == 1
+    reader.request("POST", V2, expired, status=409)
+
+    # Replacing a generation matters even if the bytes and file ID stay identical.
+    pending = begin(node_ids=[root])
+    owner.request("POST", f"/files/{other}/index", status=202)
+    wait_ready(owner, other)
+    reader.request("POST", V2, pending, status=409)
+
+    pending = begin(node_ids=[nested])
+    owner.request("PATCH", f"/nodes/{other}", {"parent_id": root})
+    reader.request("POST", V2, pending, status=409)
+
+    pending = begin(node_ids=[root])
+    owner.request("DELETE", f"/nodes/{other}", status=204)
+    reader.request("POST", V2, pending, status=409)
+
+    # Keep one explicit selection readable after the inherited grant goes away.
+    owner.post(f"/nodes/{nested}/shares", (200, 201), username=grantee["username"])
+    explicit = begin(node_ids=[root, nested])
+    global_page = begin()
+
+    def revoke(node):
+        owner.request("DELETE", f"/nodes/{node}/shares/{grantee['user_id']}", status=204)
+
+    revoke(root)
+    reader.request("POST", V2, explicit, status=404)
+    reader.request("POST", V2, global_page, status=409)
+    reader.request("POST", V2, {"query": QUERY, "file_id": long}, status=404)
+    # The second page has already been scored when the final grant disappears.
+    pending = begin(node_ids=[nested])
+    assert race(reader, [nested], lambda: revoke(nested), 404, path=V2,
+                cursor=pending["cursor"]) == {"error": "not found"}
+
+
+def check_v2(guest, owner, reader, grantee, chunk, wait_ready):
+    def folder(name, parent=None):
+        return owner.post("/folders", 201, name=name, parent_id=parent)["id"]
+
+    def upload(parent, name, text):
+        data = text.encode()
+        node = owner.post("/files", (200, 201), name=name, size=len(data),
+                          parent_id=parent, index=True)
+        chunk(owner, f"/files/{node['id']}/content", 0, data)
+        return node["id"]
+
+    root = folder("paged-search")
+    nested = folder("tied", root)
+    name = "études-0.txt"
+    long = upload(root, name, "".join(f"Observation {i}: {QUERY} " for i in range(220)))
+    excerpt = "Café déjà vu — 東京\nПривет, мир!"
+    tied = [upload(nested, f"études-{i}.txt", excerpt) for i in range(22)]
+    for file_id in [long, *tied]:
+        wait_ready(owner, file_id)
+    owner.post(f"/nodes/{root}/shares", (200, 201), username=grantee["username"])
+    _invalid_searches(guest, reader, root, long)
+
+    # Compare passages, not just ranks: a repeated page can still have fresh ranks.
+    with psycopg2.connect(host="postgres", dbname="integration", user="postgres",
+                          password="integration") as db, db.cursor() as cursor:
+        cursor.execute("SELECT content FROM file_chunks WHERE file_id = %s", (long,))
+        passages = Counter(text for text, in cursor)
+    assert sum(passages.values()) > 20
+
+    def check_long(hits):
+        assert all(hit["file_id"] == long and hit["name"] == name for hit in hits)
+        assert Counter(hit["text"] for hit in hits) == passages
+
+    check_long(_pages(reader, file_id=long))
+    check_long(_pages(reader, node_ids=[root], source_limit=1))
+    pair = _pages(reader, node_ids=[long, tied[0]], source_limit=2)
+    assert all(hit["file_id"] == long for hit in pair[:3])
+    check_long([hit for hit in pair if hit["file_id"] == long])
+    single, = [hit for hit in pair if hit["file_id"] != long]
+    assert single["file_id"] == tied[0] and single["name"] == name and single["text"] == excerpt
+
+    # Identical embeddings straddle the page boundary. Neither overlapping roots
+    # nor switching to the global allow-list may duplicate or reorder these ties.
+    scoped = _pages(reader, node_ids=[root, nested, tied[0]])
+    check_long([hit for hit in scoped if hit["file_id"] == long])
+    short = [hit for hit in scoped if hit["file_id"] != long]
+    assert Counter(hit["file_id"] for hit in short) == Counter(tied)
+    assert all(hit["text"] == excerpt for hit in short)
+    assert len({hit["score"] for hit in short}) == 1
+    order = [hit["file_id"] for hit in short]
+    assert [hit["file_id"] for hit in _pages(reader, node_ids=[nested])] == order
+    global_hits = _pages(reader)
+    assert [hit["file_id"] for hit in global_hits if hit["file_id"] in tied] == order
+    check_long([hit for hit in global_hits if hit["file_id"] == long])
+    # Short matching passages fit beyond the first retrieval page; the long
+    # file then forces chat to stop before the remaining evidence runs out.
+    evidence = chat.complete(reader, query=excerpt, limited=True)
+    assert {hit["file_id"] for hit in evidence[:len(tied)]} == set(tied)
+    capped = _pages(reader, node_ids=[root], source_limit=20)
+    assert len({hit["file_id"] for hit in capped}) == 20
+    check_long([hit for hit in capped if hit["file_id"] == long])
+    assert len(capped) == sum(passages.values()) + 19
+
+    legacy = reader.post("/search", query=QUERY, file_id=long)
+    assert len(legacy) == 5
+    assert all(set(hit) == {"file_id", "name", "text", "score"} for hit in legacy)
+    _check_cursors(owner, reader, root, nested, long, tied.pop(), grantee, wait_ready)
+    for node in [*tied, long, nested, root]:
+        owner.request("DELETE", f"/nodes/{node}", status=204)
+    print("File-aware search, Unicode, tied pages, cursor expiry and reauthorization passed")

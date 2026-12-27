@@ -21,6 +21,12 @@ pub(crate) struct Database {
 
 impl Database {
     pub(crate) async fn new() -> Self {
+        let db = Self::empty().await;
+        crate::db::MIGRATOR.run(&db.pool).await.unwrap();
+        db
+    }
+
+    async fn empty() -> Self {
         let options: PgConnectOptions = std::env::var("CLOUD_STORAGE_TEST_DATABASE_URL")
             .expect("provide a disposable PostgreSQL instance")
             .parse()
@@ -36,10 +42,6 @@ impl Database {
             .unwrap();
         let pool = PgPoolOptions::new()
             .connect_with(options.options([("search_path", &schema)]))
-            .await
-            .unwrap();
-        sqlx::raw_sql(include_str!("../../../schema.sql"))
-            .execute(&pool)
             .await
             .unwrap();
         Self {
@@ -69,6 +71,39 @@ impl Database {
             .unwrap();
         assert_eq!(pass.failures, 0);
     }
+}
+
+#[tokio::test]
+#[ignore = "requires CLOUD_STORAGE_TEST_DATABASE_URL pointing to disposable PostgreSQL"]
+async fn migrations_adopt_existing_nodes_and_preserve_volume_identity() {
+    let db = Database::empty().await;
+    let pool = &db.pool;
+    sqlx::raw_sql(include_str!(
+        "../../../migrations/202612260001_baseline.sql"
+    ))
+    .execute(pool)
+    .await
+    .unwrap();
+    let owner = new_owner(pool).await;
+    let file = new_file(pool, owner, 6, "disabled").await;
+    let authority =
+        || sqlx::query_scalar::<_, Uuid>("SELECT id FROM fileloft_authority").fetch_one(pool);
+    let original = authority().await.unwrap();
+
+    let migrate = || crate::db::MIGRATOR.run(pool);
+    tokio::try_join!(migrate(), migrate()).unwrap();
+    migrate().await.unwrap();
+    assert_eq!(authority().await.unwrap(), original);
+    assert_eq!(
+        projection(pool, file).await,
+        Some((false, "disabled".into()))
+    );
+    sqlx::query("SELECT j.status, i.dest_id, l.token_digest FROM copy_jobs j
+                 JOIN copy_items i ON i.job_id=j.id JOIN share_links l ON l.node_id=i.source_id LIMIT 0")
+        .execute(pool)
+        .await
+        .unwrap();
+    db.close().await;
 }
 
 async fn new_owner(pool: &PgPool) -> Uuid {

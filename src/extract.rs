@@ -241,11 +241,20 @@ fn separator(ch: char) -> bool {
 fn normalize(output: &[u8]) -> Result<String> {
     let text = str::from_utf8(output).context("expected UTF-8 text")?;
     let mut value = String::with_capacity(text.len());
-    for word in text.split(separator).filter(|word| !word.is_empty()) {
-        if !value.is_empty() {
-            value.push(' ');
+    for (i, line) in text.trim_matches(separator).lines().enumerate() {
+        if i != 0 {
+            value.push('\n');
         }
-        value.push_str(word);
+        for (j, word) in line
+            .split(separator)
+            .filter(|word| !word.is_empty())
+            .enumerate()
+        {
+            if j != 0 {
+                value.push(' ');
+            }
+            value.push_str(word);
+        }
     }
     ensure!(!value.is_empty(), "no readable text found");
     Ok(value)
@@ -304,7 +313,9 @@ mod tests {
     #[test]
     fn normalizes_unicode_and_rejects_unreadable_text() {
         let input = "\u{feff}  Caf\u{e9}\r\n\t世界\0данные\u{a0}";
-        assert_eq!(normalize(input.as_bytes()).unwrap(), "Café 世界 данные");
+        assert_eq!(normalize(input.as_bytes()).unwrap(), "Café\n世界 данные");
+        let multiline = "e\u{301}\n\n日本語";
+        assert_eq!(normalize(multiline.as_bytes()).unwrap(), multiline);
         for unreadable in [&[][..], &[0xff], b"\t\n\0 "] {
             assert!(Format::Plain.validated_mime(unreadable).is_err());
             assert!(Format::Markdown.validated_mime(unreadable).is_err());

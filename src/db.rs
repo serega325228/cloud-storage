@@ -1,16 +1,17 @@
 use anyhow::{Context, Result};
-use sqlx::{PgPool, postgres::PgPoolOptions};
+use sqlx::{PgPool, migrate::Migrator, postgres::PgPoolOptions};
+
+pub(crate) static MIGRATOR: Migrator = sqlx::migrate!();
 
 pub async fn get_pool(db_url: &str) -> Result<PgPool> {
     let pool = PgPoolOptions::new()
         .max_connections(16)
         .connect(db_url)
         .await?;
-    sqlx::query("SELECT 'refresh_sessions'::regclass, 'refresh_tokens'::regclass, 'nodes'::regclass,
-        'copy_jobs'::regclass, 'copy_items'::regclass, 'share_links'::regclass, payload FROM purge_queue LIMIT 0")
-        .execute(&pool)
+    MIGRATOR
+        .run(&pool)
         .await
-        .context("missing or incompatible development schema; schema.sql is for empty databases only")?;
+        .context("applying PostgreSQL migrations")?;
     Ok(pool)
 }
 

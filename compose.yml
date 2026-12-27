@@ -9,7 +9,6 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set a URL-safe POSTGRES_PASSWORD in .env}
     volumes:
       - db:/var/lib/postgresql/data
-      - ./schema.sql:/docker-entrypoint-initdb.d/schema.sql:ro
     healthcheck:
       test: [CMD-SHELL, pg_isready -U storage -d storage -h 127.0.0.1]
       interval: 3s
@@ -74,6 +73,7 @@ services:
       CHAT_BASE_URL: ${CHAT_BASE_URL:-http://chat:8080/v1}
       CHAT_API_KEY: ${CHAT_API_KEY:-}
       CHAT_MODEL: ${CHAT_MODEL:-qwen}
+      CHAT_CONTEXT_TOKENS: ${CHAT_CONTEXT_TOKENS:-8192}
       OCR_LANG: ${OCR_LANG:-eng}
 
 volumes:

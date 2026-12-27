@@ -185,9 +185,7 @@ async fn bind_volume(pool: &PgPool, namespace: Uuid) -> anyhow::Result<()> {
     .bind(namespace)
     .execute(pool)
     .await
-    .context(
-        "missing or incompatible PostgreSQL storage schema; schema.sql is for empty databases only",
-    )?;
+    .context("binding PostgreSQL storage volume")?;
     let bound =
         sqlx::query_scalar::<_, Uuid>("SELECT namespace FROM storage_volume WHERE singleton")
             .fetch_optional(pool)

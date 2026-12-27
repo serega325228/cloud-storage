@@ -6,7 +6,7 @@ Replace the single long-lived bearer token with first-party access and refresh t
 
 ## 1. Development schema and configuration
 
-- Use one unversioned `schema.sql` for **empty development databases only**. PostgreSQL Compose initialization loads it on first creation; standalone developers can use `psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql` against an empty database. Remove startup migrations. Never modify or reset an existing database automatically. An older installation needs the new auth tables and `purge_queue.payload` provisioned separately before cutover; existing opaque bearer tokens are not accepted.
+- The API now applies embedded SQLx migrations on startup for both empty databases and existing installations. See the deployment runbook in `FEATURE_PLAN.md`. Existing opaque bearer tokens are not accepted.
 - Keep `users` and storage tables intact. Use `refresh_sessions(id uuid PK, user_id uuid, created_at timestamptz, expires_at timestamptz)` with a 30-day absolute expiry per login, and `refresh_tokens(token_hash bytea PK, session_id uuid, used_at timestamptz nullable)` cascading on session deletion. Only hashes persist. At most one unused token per session. Clean up expired sessions independently of AI availability.
 - Require `JWT_SECRET` (at least 32 bytes of randomly generated secret material, for example `openssl rand -hex 32`); never log or commit it. The service must fail closed on missing/weak configuration. Store only non-secret examples. PostgreSQL and payloads stay private. Test credentials belong only to isolated integration services.
 

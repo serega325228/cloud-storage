@@ -1,3 +1,5 @@
+mod clone;
+
 use std::time::Duration;
 
 use sqlx::{FromRow, PgConnection, PgPool};
@@ -29,9 +31,7 @@ struct Item {
 
 // The caller holds the job row lock. No payload IDs come from request data.
 pub(super) async fn abandon(db: &mut PgConnection, id: Uuid, code: Option<&str>) -> Result<Job> {
-    sqlx::query("WITH removed AS (DELETE FROM copy_items WHERE job_id=$1 RETURNING dest_id,size)
-        INSERT INTO purge_queue(file_id,vectors) SELECT dest_id,false FROM removed WHERE size IS NOT NULL
-        ON CONFLICT DO NOTHING").bind(id).execute(&mut *db).await?;
+    clone::discard(db, id, true).await?;
     Ok(sqlx::query_as(
         "UPDATE copy_jobs SET finished_at=now(), lease_until=NULL, parent_id=NULL,
         status=CASE WHEN $2::text IS NULL THEN 'canceled' ELSE 'failed' END,error_code=$2
@@ -77,22 +77,38 @@ async fn stage(state: &Shared, lease: &Lease) -> Result<Vec<Item>> {
         .storage
         .check_copy_capacity(items.iter().filter_map(|i| i.size).sum::<i64>() as u64)
         .await?;
+    let mut budget = clone::Budget::default();
     for (index, item) in items.iter().enumerate() {
         let Some(size) = item.size else { continue };
         // Complete node IDs are immutable payload identities. Walk the staged
         // path too: a separate direct grant cannot legitimize a moved child.
-        sqlx::query("WITH RECURSIVE path AS (
+        let version: Option<Uuid> = sqlx::query_scalar(
+            "WITH RECURSIVE path AS (
             SELECT * FROM copy_items WHERE job_id=$1 AND source_id=$2
             UNION ALL SELECT p.* FROM copy_items p JOIN path i ON p.dest_id=i.dest_parent
-        ) SELECT FROM copy_jobs WHERE id=$1 AND status='running' AND lease_until>now() AND NOT cancel_requested
+        ) SELECT CASE WHEN s.index_status='ready' THEN s.index_version END
+            FROM copy_jobs j JOIN nodes s ON s.id=$2
+            WHERE j.id=$1 AND j.status='running' AND j.lease_until>now() AND NOT j.cancel_requested
             AND NOT EXISTS(SELECT FROM path i LEFT JOIN visible_nodes($3) n ON n.id=i.source_id
                 WHERE n.id IS NULL OR NOT n.complete OR n.parent_id IS DISTINCT FROM i.source_parent
-                OR n.name<>i.name OR n.size IS DISTINCT FROM i.size)")
-            .bind(lease.id).bind(item.source_id).bind(lease.requester_id).fetch_optional(&state.pool).await?.ok_or(Error::NotFound)?;
+                OR n.name<>i.name OR n.size IS DISTINCT FROM i.size)",
+        )
+        .bind(lease.id)
+        .bind(item.source_id)
+        .bind(lease.requester_id)
+        .fetch_optional(&state.pool)
+        .await?
+        .ok_or(Error::NotFound)?;
         state
             .storage
             .copy_file(item.source_id, item.dest_id, size as u64)
             .await?;
+        if let Some(version) = version
+            && (1..=crate::files::MAX_INDEX_BYTES).contains(&size)
+            && extract::method(&item.name).is_some()
+        {
+            budget.stage(state, lease, item, version).await?;
+        }
         sqlx::query("UPDATE copy_jobs SET completed_items=$2 WHERE id=$1 AND status='running' AND NOT cancel_requested RETURNING id")
             .bind(lease.id).bind((index+1) as i32).fetch_optional(&state.pool).await?.ok_or(Error::NotFound)?;
     }
@@ -122,7 +138,7 @@ async fn publish(pool: &PgPool, lease: &Lease, items: &[Item]) -> Result<()> {
     .fetch_optional(&mut *tx)
     .await?
     .ok_or(Error::NotFound)?;
-    // This bounded, metadata-only critical section excludes tree and grant
+    // This bounded, database-only critical section excludes tree and grant
     // writes (including ancestor moves), not downloads or searches.
     sqlx::query("LOCK TABLE nodes, shares IN SHARE ROW EXCLUSIVE MODE")
         .execute(&mut *tx)
@@ -167,10 +183,11 @@ async fn publish(pool: &PgPool, lease: &Lease, items: &[Item]) -> Result<()> {
         SELECT dest_id,$2,dest_parent,name,CASE WHEN size IS NULL THEN 'folder' ELSE 'file' END,size,true,m.method
         FROM copy_items JOIN unnest($3::uuid[],$4::text[]) m(dest_id,method) USING(dest_id) WHERE job_id=$1")
         .bind(id).bind(user).bind(children).bind(methods).execute(&mut *tx).await?;
-    sqlx::query("DELETE FROM copy_items WHERE job_id=$1")
+    sqlx::query(include_str!("publish_indexes.sql"))
         .bind(id)
         .execute(&mut *tx)
         .await?;
+    clone::discard(&mut tx, id, false).await?;
     sqlx::query("UPDATE copy_jobs SET status='completed',root_ids=$2,completed_items=total_items,
         finished_at=clock_timestamp(),lease_until=NULL,parent_id=NULL WHERE id=$1 AND lease_until>clock_timestamp() RETURNING id")
         .bind(id).bind(roots).fetch_one(&mut *tx).await?;
@@ -323,6 +340,20 @@ mod tests {
                 .await
                 .unwrap();
             storage.copy_file(source, dest, 3).await.unwrap();
+            let generation = Uuid::new_v4();
+            let pending = Uuid::new_v4();
+            sqlx::query("UPDATE copy_items SET source_version=gen_random_uuid(),dest_version=$1,writing=ARRAY[$2::uuid]")
+                .bind(generation)
+                .bind(pending)
+                .execute(pool)
+                .await
+                .unwrap();
+            sqlx::query("INSERT INTO copy_chunks VALUES ($1,gen_random_uuid(),$2,'hash')")
+                .bind(dest)
+                .bind(pending)
+                .execute(pool)
+                .await
+                .unwrap();
             drop(storage);
             let storage = open().await.unwrap();
             db.reconcile(&storage).await;
@@ -340,6 +371,14 @@ mod tests {
             assert_eq!(failed.status, "failed");
             assert_eq!(failed.error_code.as_deref(), Some("interrupted"));
             assert!(failed.root_ids.is_empty());
+            let cleanup: (Uuid, Uuid, Vec<Uuid>) = sqlx::query_as(
+                "SELECT file_id,version,writing FROM copy_vector_cleanup
+                 WHERE NOT EXISTS (SELECT FROM copy_chunks) AND NOT EXISTS (SELECT FROM copy_items)",
+            )
+            .fetch_one(pool)
+            .await
+            .unwrap();
+            assert_eq!(cleanup, (dest, generation, vec![pending]));
             db.reconcile(&storage).await;
             assert!(storage.status(dest).await.unwrap().is_none());
             let mut bytes = Vec::new();

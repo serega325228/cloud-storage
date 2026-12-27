@@ -1,6 +1,10 @@
 mod archive;
 
-use std::{net::SocketAddr, sync::Arc, time::Duration};
+use std::{
+    net::SocketAddr,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
 
 use argon2::{Argon2, PasswordHash, PasswordVerifier};
 use axum::{
@@ -38,14 +42,30 @@ use crate::{
 pub(crate) struct Links {
     base: Option<String>,
     slots: Arc<Semaphore>,
+    rejection_log: Mutex<Option<Instant>>,
 }
 
 impl Links {
     pub(crate) fn new(base: Option<String>) -> Self {
+        if base.is_some() {
+            eprintln!("Public link creation enabled");
+        } else {
+            eprintln!("Public link creation disabled: PUBLIC_LINK_BASE_URL is not set");
+        }
         Self {
             base,
             slots: Arc::new(Semaphore::new(8)),
+            rejection_log: Mutex::new(None),
         }
+    }
+
+    fn should_log_rejection(&self, now: Instant) -> bool {
+        let mut last = self.rejection_log.lock().unwrap();
+        if last.is_some_and(|then| now.duration_since(then) < Duration::from_secs(60)) {
+            return false;
+        }
+        *last = Some(now);
+        true
     }
 }
 
@@ -104,8 +124,44 @@ async fn create(
     user: User,
     Path(node): Path<Uuid>,
     input: Result<Json<Create>, JsonRejection>,
+) -> Response {
+    let response = match state.links.base.as_deref() {
+        Some(base) => issue(&state, base, user, node, input).await.into_response(),
+        None => (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "code": "public_links_disabled",
+                "error": "Public link creation is disabled on this server",
+            })),
+        )
+            .into_response(),
+    };
+    let status = response.status();
+    if !status.is_success() && state.links.should_log_rejection(Instant::now()) {
+        let reason = match status {
+            StatusCode::FORBIDDEN => "public_links_disabled",
+            StatusCode::NOT_FOUND => "missing_or_not_owned",
+            StatusCode::CONFLICT => "conflict",
+            StatusCode::BAD_REQUEST => "invalid_request",
+            StatusCode::PAYLOAD_TOO_LARGE => "payload_too_large",
+            StatusCode::TOO_MANY_REQUESTS => "busy",
+            _ => "server_error",
+        };
+        eprintln!(
+            "operation=create_public_link status={} reason={reason}",
+            status.as_u16()
+        );
+    }
+    response
+}
+
+async fn issue(
+    state: &Shared,
+    base: &str,
+    user: User,
+    node: Uuid,
+    input: Result<Json<Create>, JsonRejection>,
 ) -> Result<Response> {
-    let base = state.links.base.as_deref().ok_or(Error::NotFound)?;
     let Json(input) = input.map_err(|e| match e {
         JsonRejection::BytesRejection(_) => Error::TooLarge,
         _ => Error::Invalid("invalid link request"),
@@ -127,7 +183,7 @@ async fn create(
         .await?
         .ok_or(Error::NotFound)?;
         Some(
-            password_job(&state, move || {
+            password_job(state, move || {
                 if verifies(&owner_hash, &password)? {
                     return Ok(None);
                 }
@@ -182,18 +238,23 @@ async fn list(
     State(state): State<Shared>,
     user: User,
     Path(node): Path<Uuid>,
-) -> Result<Json<Vec<Metadata>>> {
+) -> Result<impl IntoResponse> {
     sqlx::query("SELECT 1 FROM nodes WHERE id = $1 AND owner_id = $2")
         .bind(node)
         .bind(user.id)
         .fetch_optional(&state.pool)
         .await?
         .ok_or(Error::NotFound)?;
-    let rows = sqlx::query_as(
+    let rows: Vec<Metadata> = sqlx::query_as(
         "SELECT id, created_at, expires_at, password_hash IS NOT NULL AS password_required
          FROM share_links WHERE node_id = $1 AND expires_at > statement_timestamp() ORDER BY created_at DESC, id",
     ).bind(node).fetch_all(&state.pool).await?;
-    Ok(Json(rows))
+    let creation = if state.links.base.is_some() {
+        "enabled"
+    } else {
+        "disabled"
+    };
+    Ok(([("Public-Link-Creation", creation)], Json(rows)))
 }
 
 async fn revoke(
@@ -353,6 +414,16 @@ async fn authorized(state: Shared, token: &str, headers: &HeaderMap) -> Result<R
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejection_logging_resumes_after_a_minute_even_under_load() {
+        let links = Links::new(None);
+        let start = Instant::now();
+        assert!(links.should_log_rejection(start));
+        assert!(!links.should_log_rejection(start));
+        assert!(!links.should_log_rejection(start + Duration::from_secs(59)));
+        assert!(links.should_log_rejection(start + Duration::from_secs(60)));
+    }
 
     #[test]
     fn requires_single_guest_basic_credential() {

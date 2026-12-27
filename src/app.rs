@@ -52,6 +52,7 @@ pub async fn run() -> anyhow::Result<()> {
                     ai.qdrant,
                     ai.collection,
                     ai.qdrant_key,
+                    ai.chat_context_tokens,
                 )
             })
             .transpose()?,
@@ -74,9 +75,10 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::select! {
         result = axum::serve(listener, app).into_future() => result?,
         result = worker => result?,
-         () = files::copy_worker(&state) => (),
-         result = files::links::serve(config.public_link_bind, state.clone()) => result?,
-         () = files::links::cleanup(&state.pool) => (),
+        () = files::copy_worker(&state) => (),
+        result = files::links::serve(config.public_link_bind, state.clone()) => result?,
+        () = files::links::cleanup(&state.pool) => (),
+        () = rag::expire_cursors(&state.pool) => (),
         () = maintenance.run(&state) => (),
         () = db::expire_sessions(&state.pool) => (),
     }

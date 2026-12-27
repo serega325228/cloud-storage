@@ -12,7 +12,8 @@ FROM rust:1.99-slim-trixie AS build
 WORKDIR /work/cloud-storage
 COPY --from=fileloft /Cargo.toml /work/fileloft/Cargo.toml
 COPY --from=fileloft /crates/ /work/fileloft/crates/
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock build.rs ./
+COPY migrations/ migrations/
 COPY src/ src/
 RUN --mount=type=cache,target=/usr/local/cargo/registry \
     --mount=type=cache,target=/work/cloud-storage/target \

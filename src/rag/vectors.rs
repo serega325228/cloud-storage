@@ -1,3 +1,6 @@
+mod clone;
+mod paging;
+
 use anyhow::{Result, ensure};
 use reqwest::{Client, Method, RequestBuilder, StatusCode};
 use serde::{Deserialize, Serialize};
@@ -5,7 +8,9 @@ use serde_json::json;
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
-pub(super) struct Vectors {
+pub(super) const VERSION_BATCH: usize = 4096;
+
+pub(crate) struct Vectors {
     http: Client,
     url: String,
     key: Option<String>,
@@ -123,7 +128,7 @@ impl Vectors {
         Ok(())
     }
 
-    pub async fn query(
+    pub(super) async fn query(
         &self,
         vector: &[f32],
         versions: &[Uuid],
@@ -141,7 +146,7 @@ impl Vectors {
         // Bound each allow-list and merge the best scores across batches. An
         // empty permission set must never become an unfiltered Qdrant request.
         let mut hits = Vec::new();
-        for allowed in versions.chunks(4096) {
+        for allowed in versions.chunks(VERSION_BATCH) {
             let response: Response = self
                 .request(Method::POST, "/points/query")
                 .json(&json!({

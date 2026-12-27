@@ -1,9 +1,71 @@
 import json
 import time
 from concurrent.futures import ThreadPoolExecutor
+from http.client import HTTPConnection
 from uuid import uuid4
 
 import psycopg2
+
+from scoped import VectorProxy
+
+
+def qdrant(operation, method='POST', **fields):
+    connection = HTTPConnection('qdrant', 6333, timeout=15)
+    try:
+        connection.request(method, '/collections/storage_chunks/points' + operation,
+                           json.dumps(fields), {'Content-Type': 'application/json'})
+        response = connection.getresponse()
+        assert response.status == 200
+        return json.loads(response.read())['result']
+    finally:
+        connection.close()
+
+
+def points(file):
+    return qdrant('/scroll', filter={'must': [{'key': 'file', 'match': {'value': file}}]},
+                   with_payload=True, with_vector=True, limit=64)['points']
+
+
+def generation(db, file):
+    with db, db.cursor() as cur:
+        cur.execute('SELECT index_version, c.id, content FROM nodes n JOIN file_chunks c '
+                    'ON n.id=c.file_id AND n.index_version=c.version '
+                    "WHERE n.id=%s AND n.index_status='ready'", (file,))
+        rows = cur.fetchall()
+    actual = points(file)
+    assert rows and len(actual) == len(rows)
+    version = rows[0][0]
+    assert all(p['payload']['file'] == file and p['payload']['version'] == version for p in actual)
+    assert {p['id'] for p in actual} == {row[1] for row in rows}
+    return version, {p['id'] for p in actual}, {p['id']: p['vector'] for p in actual}, rows
+
+
+def assert_cloned(db, source, copy):
+    old, old_ids, old_vectors, before = generation(db, source)
+    new, new_ids, new_vectors, after = generation(db, copy)
+    assert old != new and old_ids.isdisjoint(new_ids)
+    assert sorted(row[2] for row in before) == sorted(row[2] for row in after)
+    for _, point, text in before:
+        assert any(text == body and all(abs(a - b) < 1e-5 for a, b in
+                                       zip(old_vectors[point], new_vectors[dest], strict=True))
+                   for _, dest, body in after)
+
+
+def wait_cleanup(db, file, version, *, late=False):
+    deadline = time.monotonic() + 40
+    with db, db.cursor() as cur:
+        while True:
+            cur.execute('SELECT first_pass FROM copy_vector_cleanup WHERE file_id=%s AND version=%s',
+                        (file, version))
+            row = cur.fetchone()
+            if row == ((False,) if late else None):
+                break
+            assert time.monotonic() < deadline, 'staged generation not cleaned up'
+            time.sleep(0.1)
+        cur.execute('SELECT EXISTS(SELECT FROM copy_chunks WHERE dest_id=%s) OR '
+                    'EXISTS(SELECT FROM copy_items WHERE dest_id=%s)', (file, file))
+        assert not cur.fetchone()[0]
+    assert not any(p['payload']['version'] == version for p in points(file))
 
 
 def check_copies(owner, reader, grantee, chunk, wait_ready=None):
@@ -123,17 +185,29 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
                 assert time.monotonic() < deadline
                 time.sleep(0.1)
     # Inherited permission at the destination is independent of every source
-    # grant. Exercise the exact depth bound and a later explicit index request.
+    # grant. Exercise the exact depth bound and a mixed tree.
     source = folder(owner, 'deep')
     leaf = source
     for _ in range(62):
         leaf = folder(owner, 'sub', leaf)
-    text = b'The coral telescope is on the balcony.'
+    text = b'The coral telescope is on the balcony. ' + b'A bright sky over the sea. ' * 35
     original = upload(leaf, 'copy.txt', text)
+    upload(leaf, 'unindexed.txt', text)
+    upload(leaf, 'blank.txt', b'')
+    broken = upload(leaf, 'broken.txt', b'bad')
+    with db, db.cursor() as cur:
+        cur.execute("UPDATE nodes SET index_status='failed',index_error='private' WHERE id=%s", (broken,))
     owner.post(f'/nodes/{source}/shares', username=grantee['username'])
     if wait_ready:
         owner.request('POST', f'/files/{original}/index', status=202)
         wait_ready(owner, original)
+    else:
+        # Simulate a previously indexed installation restarted with AI off.
+        with db, db.cursor() as cur:
+            cur.execute("UPDATE nodes SET index_status='ready',index_version=gen_random_uuid() "
+                        'WHERE id=%s', (original,))
+            cur.execute('INSERT INTO file_chunks SELECT gen_random_uuid(),id,index_version,%s '
+                        'FROM nodes WHERE id=%s', (text.decode(), original))
     with db, db.cursor() as cur:
         cur.execute('SELECT username FROM users JOIN nodes ON nodes.owner_id=users.id '
                     'WHERE nodes.id=%s', (original,))
@@ -141,26 +215,130 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
     reader.post(f'/nodes/{target}/shares', username=username)
     copied_tree = wait(submit(source, original, parent=target))
     ancestor, = copied_tree['root_ids']
-    assert copied_tree['total_items'] == 64
+    assert copied_tree['total_items'] == 67
     for _ in range(62):
         ancestor = children(ancestor)['sub']['id']
-    fresh = children(ancestor)['copy.txt']
-    assert fresh['index_status'] == 'disabled'
+    mixed = children(ancestor)
+    assert mixed['unindexed.txt']['index_status'] == mixed['blank.txt']['index_status'] == 'disabled'
+    assert mixed['broken.txt']['index_status'] == 'disabled' and not mixed['broken.txt']['index_error']
+    fresh = mixed['copy.txt']
+    assert fresh['index_status'] == ('ready' if wait_ready else 'failed')
     copied_file = fresh['id']
     assert contents(owner, copied_file) == text
     assert reader.get(f'/nodes/{copied_file}/shares') == []
     reader.request('PATCH', f'/nodes/{copied_file}', {'parent_id': None})
     owner.request('GET', f'/files/{copied_file}/content', status=404)
-    if wait_ready:
-        query = {'query': 'Where is the coral telescope?', 'file_id': copied_file}
-        assert reader.post('/search', **query) == []
-        reader.request('POST', f'/files/{copied_file}/index', status=202)
-        wait_ready(reader, copied_file)
-        assert reader.post('/search', **query)[0]['file_id'] == copied_file
+    if not wait_ready:
+        assert fresh['index_error']
+        reader.request('POST', f'/files/{copied_file}/index', status=503)
         with db, db.cursor() as cur:
-            cur.execute('SELECT count(DISTINCT index_version) FROM nodes WHERE id IN (%s,%s)',
-                        (original, copied_file))
-            assert cur.fetchone() == (2,)
+            cur.execute('SELECT count(*) FROM file_chunks WHERE file_id=%s', (copied_file,))
+            assert cur.fetchone() == (0,)
+    else:
+        query = {'query': 'Where is the coral telescope?', 'file_id': copied_file}
+        assert_cloned(db, original, copied_file)
+        hits = reader.post('/search', **query)
+        sources = reader.post('/chat', **query)['sources']
+        assert hits and sources and all(hit['file_id'] == copied_file for hit in hits + sources)
+        plain = mixed['unindexed.txt']['id']
+        assert reader.post('/search', query=query['query'], file_id=plain) == []
+        reader.request('POST', f'/files/{plain}/index', status=202)
+        wait_ready(reader, plain)
+        assert reader.post('/search', query=query['query'], file_id=plain)
+        direct, = wait(submit(original))['root_ids']
+        node = reader.get('/nodes/' + direct)
+        assert node['name'] == 'copy (1).txt' and node['index_method'] == 'text'
+        assert_cloned(db, original, direct)
+        before = generation(db, original)
+        reader.request('POST', f'/files/{direct}/index', status=202)
+        wait_ready(reader, direct)
+        reader.request('DELETE', f'/nodes/{direct}', status=204)
+        assert generation(db, original)[:2] == before[:2]
+
+        # Pause a real upsert before it reaches Qdrant. Cancellation must
+        # survive a PUT that lands *after* initial cleanup. A generation swap
+        # instead preserves bytes and invalidates only this file's clone.
+        for action in ('cancel', 'reindex'):
+            received, release = VectorProxy.pause_clone(canceled=action == 'cancel')
+            try:
+                active = submit(original)
+                assert received.wait(30)
+                VectorProxy.clone_gate = None
+                with db, db.cursor() as cur:
+                    cur.execute('SELECT dest_id,dest_version,writing FROM copy_items WHERE job_id=%s',
+                                (active['id'],))
+                    hidden, version, writing = cur.fetchone()
+                    assert writing and version
+                reader.request('GET', '/nodes/' + hidden, status=404)
+                if action == 'cancel':
+                    reader.request('DELETE', '/copies/' + active['id'])
+                    wait(active, 'canceled')
+                    wait_cleanup(db, hidden, version, late=True)
+                else:
+                    owner.request('POST', f'/files/{original}/index', status=202)
+                    wait_ready(owner, original)
+            finally:
+                VectorProxy.clone_gate = None
+                release.set()
+            if action == 'cancel':
+                wait_cleanup(db, hidden, version)
+                reader.request('GET', '/nodes/' + hidden, status=404)
+            else:
+                assert wait(active)['root_ids'] == [hidden]
+                failed = reader.get('/nodes/' + hidden)
+                assert failed['index_status'] == 'failed' and failed['index_error']
+                assert contents(reader, hidden) == text
+                reader.request('POST', f'/files/{hidden}/index', status=202)
+                wait_ready(reader, hidden)
+                wait_cleanup(db, hidden, version)
+                assert generation(db, hidden)[0] != version
+                assert contents(reader, hidden) == text
+
+        # Grow the ready generation with real points, then lose the remaining
+        # source points after the first batch was read. Even a successful PUT
+        # must not leave the copy partially indexed.
+        sample = points(original)[0]
+        with db, db.cursor() as cur:
+            cur.execute('INSERT INTO file_chunks SELECT gen_random_uuid(),file_id,version,content '
+                        'FROM file_chunks CROSS JOIN generate_series(1,32) WHERE id=%s RETURNING id',
+                        (sample['id'],))
+            extra_ids = [row[0] for row in cur.fetchall()]
+        qdrant('?wait=true', method='PUT', batch={'ids': extra_ids,
+               'vectors': [sample['vector']] * len(extra_ids),
+               'payloads': [sample['payload']] * len(extra_ids)})
+        received, release = VectorProxy.pause_clone()
+        try:
+            active = submit(original)
+            assert received.wait(30)
+            with db, db.cursor() as cur:
+                cur.execute('SELECT dest_id,dest_version FROM copy_items WHERE job_id=%s', (active['id'],))
+                partial, version = cur.fetchone()
+            qdrant('/delete?wait=true', points=[p['id'] for p in points(original)])
+        finally:
+            VectorProxy.clone_gate = None
+            release.set()
+        assert wait(active)['root_ids'] == [partial]
+        assert reader.get('/nodes/' + partial)['index_status'] == 'failed'
+        assert contents(reader, partial) == text
+        wait_cleanup(db, partial, version)
+        # Missing vectors do not affect other indexes in the same copy.
+        second = upload(leaf, 'second.txt', text)
+        owner.request('POST', f'/files/{second}/index', status=202)
+        wait_ready(owner, second)
+        folder_copy, = wait(submit(leaf))['root_ids']
+        group = children(folder_copy)
+        assert_cloned(db, second, group['second.txt']['id'])
+        failed = group['copy.txt']
+        assert failed['index_status'] == 'failed' and failed['index_error']
+        assert contents(reader, failed['id']) == text and not points(failed['id'])
+        assert not reader.post('/search', query=query['query'], file_id=failed['id'])
+        assert reader.post('/search', **query)
+        owner.request('DELETE', f"/nodes/{source}/shares/{grantee['user_id']}", status=204)
+        reader.request('GET', '/nodes/' + original, status=404)
+        assert reader.post('/search', **query)
+        owner.request('DELETE', '/nodes/' + original, status=204)
+        assert contents(reader, copied_file) == text and reader.post('/search', **query)
+        owner.post(f'/nodes/{source}/shares', username=grantee['username'])
     extra = folder(owner, 'extra', leaf)
     folder(owner, 'overflow', extra)
     reader.request('POST', '/copies', dict(node_ids=[source], parent_id=None,

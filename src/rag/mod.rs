@@ -1,12 +1,14 @@
+mod chat;
 mod index;
 mod inference;
 mod scoped;
+mod v2;
 mod vectors;
 
 use axum::{Json, Router, extract::State, routing::post};
 use rig::providers::openai::wire;
 use serde::{Deserialize, Serialize};
-use sqlx::{FromRow, PgPool};
+use sqlx::{FromRow, PgExecutor};
 use uuid::Uuid;
 
 use crate::{
@@ -16,12 +18,14 @@ use crate::{
 };
 pub use index::worker;
 use inference::Turn;
+pub(crate) use v2::expire_cursors;
 use vectors::Vectors;
 
 pub struct Rag {
     embeddings: rig::Model<wire::Embeddings>,
     chat: rig::Model<wire::Chat>,
-    vectors: Vectors,
+    chat_context_tokens: usize,
+    pub(crate) vectors: Vectors,
 }
 
 pub fn routes() -> Router<Shared> {
@@ -29,6 +33,8 @@ pub fn routes() -> Router<Shared> {
         .route("/search", post(search))
         .route("/search/scoped", post(scoped::search))
         .route("/chat", post(chat))
+        .route("/v2/search", post(v2::search))
+        .route("/v2/chat", post(chat::chat))
 }
 
 #[derive(Deserialize)]
@@ -62,10 +68,14 @@ struct Reply {
     sources: Vec<Hit>,
 }
 
-async fn versions(pool: &PgPool, user: Uuid, file: Option<Uuid>) -> Result<Vec<Uuid>> {
+async fn versions<'e>(
+    pool: impl PgExecutor<'e>,
+    user: Uuid,
+    file: Option<Uuid>,
+) -> Result<Vec<Uuid>> {
     if let Some(id) = file {
         let version: Option<Uuid> = sqlx::query_scalar(
-            "SELECT CASE WHEN index_status = 'ready' THEN index_version END
+            "SELECT CASE WHEN complete AND index_status = 'ready' THEN index_version END
             FROM visible_nodes($1) WHERE id = $2 AND kind = 'file'",
         )
         .bind(user)
@@ -76,15 +86,23 @@ async fn versions(pool: &PgPool, user: Uuid, file: Option<Uuid>) -> Result<Vec<U
         return Ok(version.into_iter().collect());
     }
     Ok(sqlx::query_scalar(
-        "SELECT index_version FROM visible_nodes($1) WHERE index_status = 'ready'",
+        "SELECT index_version FROM visible_nodes($1) WHERE kind='file' AND complete
+         AND index_status = 'ready' AND index_version IS NOT NULL",
     )
     .bind(user)
     .fetch_all(pool)
     .await?)
 }
 
+fn validate_query(query: &str) -> Result<()> {
+    if query.trim().is_empty() || query.len() > 4096 {
+        return Err(Error::Invalid("expected a question of 1-4096 bytes"));
+    }
+    Ok(())
+}
+
 fn validate(query: &str, limit: usize) -> Result<()> {
-    if !(1..=20).contains(&limit) || query.trim().is_empty() || query.len() > 4096 {
+    if !(1..=20).contains(&limit) || validate_query(query).is_err() {
         return Err(Error::Invalid(
             "expected a question of 1-4096 bytes and limit 1-20",
         ));
@@ -141,25 +159,18 @@ async fn search(
     Ok(Json(retrieve(&state, user.id, &query).await?))
 }
 
-async fn chat(
-    State(state): State<Shared>,
-    user: User,
-    Json(input): Json<Chat>,
-) -> Result<Json<Reply>> {
-    let rag = state.rag()?;
-    if input.history.len() > 8
-        || input
-            .history
+fn validate_history(history: &[Turn]) -> Result<()> {
+    if history.len() > 8
+        || history
             .iter()
             .any(|turn| turn.question.len() + turn.answer.len() > 4096)
     {
         return Err(Error::Invalid("maximum 8 history turns of 4096 bytes each"));
     }
-    let sources = retrieve(&state, user.id, &input.query).await?;
-    let answer = rag
-        .answer(&input.query.query, input.history, &sources)
-        .await
-        .map_err(Error::Provider)?;
+    Ok(())
+}
+
+async fn recheck(state: &Shared, user: Uuid, sources: &[Hit]) -> Result<()> {
     if !sources.is_empty() {
         // If a grant was revoked while inference was running, do not release
         // either the generated answer or its now-inaccessible context.
@@ -168,7 +179,7 @@ async fn chat(
             "SELECT EXISTS (SELECT unnest($2::uuid[]) EXCEPT
             SELECT index_version FROM visible_nodes($1) WHERE index_status = 'ready')",
         )
-        .bind(user.id)
+        .bind(user)
         .bind(&versions)
         .fetch_one(&state.pool)
         .await?;
@@ -176,5 +187,21 @@ async fn chat(
             return Err(Error::NotFound);
         }
     }
+    Ok(())
+}
+
+async fn chat(
+    State(state): State<Shared>,
+    user: User,
+    Json(input): Json<Chat>,
+) -> Result<Json<Reply>> {
+    let rag = state.rag()?;
+    validate_history(&input.history)?;
+    let sources = retrieve(&state, user.id, &input.query).await?;
+    let answer = rag
+        .answer(&input.query.query, input.history, &sources)
+        .await
+        .map_err(Error::Provider)?;
+    recheck(&state, user.id, &sources).await?;
     Ok(Json(Reply { answer, sources }))
 }

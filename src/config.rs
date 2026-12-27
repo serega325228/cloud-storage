@@ -19,6 +19,7 @@ pub struct Config {
 
 pub struct AiConfig {
     pub chat: Model,
+    pub chat_context_tokens: usize,
     pub embeddings: Model,
     pub qdrant: String,
     pub qdrant_key: Option<String>,
@@ -89,8 +90,16 @@ impl AiConfig {
                     .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-')),
             "invalid QDRANT_COLLECTION"
         );
+        let chat_context_tokens = setting("CHAT_CONTEXT_TOKENS", "8192")
+            .parse()
+            .context("invalid CHAT_CONTEXT_TOKENS")?;
+        ensure!(
+            chat_context_tokens >= 1024,
+            "CHAT_CONTEXT_TOKENS must be at least 1024"
+        );
         Ok(Self {
             chat: Model::load("CHAT", "qwen2.5:3b")?,
+            chat_context_tokens,
             embeddings: Model::load("EMBEDDING", "nomic-embed-text")?,
             qdrant: endpoint("QDRANT_URL", "http://127.0.0.1:6333")?,
             qdrant_key: secret("QDRANT_API_KEY"),

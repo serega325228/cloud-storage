@@ -10,6 +10,7 @@ from io import BytesIO
 from threading import Barrier
 from zipfile import ZipFile
 
+import chat
 import copies
 import links
 import scoped
@@ -30,6 +31,7 @@ def wait_for_services():
     for host, path in (
         ("api:3000", "/health"),
         ("storage-only:3000", "/health"),
+        ("no-links:3000", "/health"),
         ("qdrant:6333", "/readyz"),
         ("embeddings:8080", "/health"),
         ("chat:8080", "/health"),
@@ -505,6 +507,7 @@ def check_storage_only():
     assert client.request("GET", path)[1] == data
     client.request("POST", f"/files/{node['id']}/index", status=503)
     scoped.check_disabled(client, node["id"])
+    chat.check_disabled(client)
     for endpoint in ("/search", "/chat"):
         client.request("POST", endpoint, {"query": QUERY}, status=503)
     with psycopg2.connect(host="offline-db", dbname="integration", user="postgres",
@@ -593,6 +596,7 @@ def check_sharing(owner, reader, owner_name, grantee, root, nested, shared):
 
 def main():
     scoped.start_vector_proxy()
+    chat.start_chat_proxy()
     wait_for_services()
     guest = Client()
     guest.request("GET", "/nodes", status=401)
@@ -606,6 +610,7 @@ def main():
     check_browser(guest, credentials)
     print("Authentication, token rotation, replay, device revocation and cookie mode passed")
     check_storage_only()
+    links.check_disabled(Client(host="no-links"), register)
 
     folder = owner.post("/folders", CREATED, name="notes")
     root = folder["id"]
@@ -629,6 +634,8 @@ def main():
         owner.request("GET", f"/nodes/{node_id}", status=404)
     print("Direct and inherited access, revocation, search and chat passed")
     scoped.check_scoped(guest, owner, reader, grantee, chunk, wait_ready)
+    chat.check_chat(guest, owner, reader, grantee, chunk, wait_ready)
+    scoped.check_v2(guest, owner, reader, grantee, chunk, wait_ready)
     copies.check_copies(owner, reader, grantee, chunk, wait_ready)
     links.check_links(owner, reader, grantee, chunk)
     with open("/certs/status.log", encoding="ascii") as log:
