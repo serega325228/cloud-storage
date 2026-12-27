@@ -22,6 +22,15 @@ pub struct Node {
     pub index_error: Option<String>,
 }
 
+#[derive(FromRow, Serialize)]
+pub(super) struct NodeView {
+    #[sqlx(flatten)]
+    #[serde(flatten)]
+    node: Node,
+    owner_username: String,
+    folder_size_bytes: Option<i64>,
+}
+
 impl Node {
     pub fn file_size(&self) -> Result<u64> {
         self.size.map(|n| n as u64).ok_or(Error::NotFound)

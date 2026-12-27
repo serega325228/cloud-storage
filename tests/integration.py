@@ -88,7 +88,7 @@ class Client:
 
 
 def register(guest, username):
-    credentials = {"username": username, "password": secrets.token_hex(16)}
+    credentials = {"username": username, "password": secrets.token_hex(10)}
     session = guest.post("/auth/register", 201, **credentials)
     assert session["username"] == username and session["user_id"]
     assert session["token_type"] == "Bearer" and session["expires_in"] == 600
@@ -101,6 +101,32 @@ def register(guest, username):
     assert login["username"] == username and login["user_id"] == session["user_id"]
     assert login["access_token"] != session["access_token"]
     return Client(login["access_token"], guest.host), login["user_id"], credentials
+
+
+def check_registration(guest):
+    for length in (11, 21):
+        guest.request("POST", "/auth/register", {
+            "username": "invalid-length", "password": "e\u0301" * length,
+        }, status=400)
+    for length in (12, 20):
+        name = "unicode-" + secrets.token_hex(5)
+        password = " " + "e\u0301" * (length - 2) + "\U0001f469\u200d\U0001f4bb"
+        account = guest.post("/auth/register", 201, username=name, password=password)
+        assert guest.post("/auth/login", username=name, password=password)["user_id"] == account["user_id"]
+        guest.request("POST", "/auth/login", {
+            "username": name, "password": password.replace("e\u0301", "é"),
+        }, status=401)
+
+    # A pre-upgrade Argon2id hash for 24 multibyte graphemes.
+    name = "legacy-" + secrets.token_hex(5)
+    with psycopg2.connect(host="no-links-db", dbname="integration", user="postgres",
+                          password="integration") as db, db.cursor() as cursor:
+        cursor.execute("INSERT INTO users VALUES (gen_random_uuid(), %s, %s)", (
+            name, "$argon2id$v=19$m=19456,t=2,p=1$bGVnYWN5LXBhc3N3b3JkIQ$"
+                  "YTTWX/LDsi0h17OwLeCxrprQj7mEKOZ4N1uQcahJQm4",
+        ))
+    assert guest.post("/auth/login", username=name, password="界" * 24)["username"] == name
+    guest.request("POST", "/auth/login", {"username": name, "password": "界" * 20}, status=401)
 
 
 def check_tokens(guest, owner, reader, credentials):
@@ -211,6 +237,71 @@ def check_rate_limit(guest):
 def children(client, parent=None):
     nodes = client.get(f"/nodes?parent_id={parent}" if parent else "/nodes")
     return {node["id"] for node in nodes}
+
+
+def check_view(client, node, parent, username, total):
+    path = f"/nodes?parent_id={parent}" if parent else "/nodes"
+    row, = [item for item in client.get(path) if item["id"] == node]
+    assert row == client.get(f"/nodes/{node}")
+    assert row["owner_username"] == username and row["folder_size_bytes"] == total
+    assert (row["size"] is None) == (total is not None)
+    return row
+
+
+def check_folder_sizes(owner, reader, username, grantee, root, nested):
+    check_view(owner, nested, root, username, 0)
+    check_view(owner, root, None, username, 0)
+    leaf = owner.post("/folders", 201, name="leaf", parent_id=nested)["id"]
+    empty = owner.post("/files", 201, name="empty", size=0, parent_id=leaf)["id"]
+    check_view(owner, root, None, username, 0)
+    name = "Résumé 世界.txt"
+    data = "First line\n世界".encode()
+    file = owner.post("/files", 201, name=name, size=len(data), parent_id=leaf)["id"]
+    path = f"/files/{file}/content"
+    chunk(owner, path, 0, data[:3])
+    owner.post(f"/nodes/{nested}/shares", username=grantee["username"])
+    reader.request("GET", f"/nodes/{file}", status=404)
+    check_view(reader, nested, None, username, 0)
+    check_view(owner, root, None, username, 0)
+    owner.request("POST", "/files", {"parent_id": leaf, "name": name, "size": 0}, status=409)
+    owner.request("POST", "/files", {"parent_id": leaf, "name": "/tmp/source.txt", "size": 0}, status=400)
+    check_offset(owner, path, 3, len(data))
+    chunk(owner, path, 3, data[3:])
+    assert reader.request("GET", path)[1] == data
+    assert check_view(reader, file, leaf, username, None)["size"] == len(data)
+    owner.post(f"/nodes/{file}/shares", username=grantee["username"])
+    mine = reader.post("/files", 201, name=name, size=0)["id"]
+    check_view(reader, mine, None, grantee["username"], None)
+    check_view(reader, file, None, username, None)
+    check_view(reader, nested, None, username, len(data))
+    check_view(owner, root, None, username, len(data))
+    # Logical sizes only: no multi-GiB payload is needed to exercise the aggregate.
+    with psycopg2.connect(host="postgres", dbname="integration", user="postgres",
+                          password="integration") as db, db.cursor() as cursor:
+        cursor.execute("""
+            INSERT INTO nodes(id,owner_id,parent_id,name,kind,size,complete)
+            SELECT gen_random_uuid(),owner_id,id,'large-' || i,'file',2147483648,true
+            FROM nodes CROSS JOIN generate_series(1,2) i WHERE id=%s RETURNING id
+        """, (root,))
+        siblings = [row[0] for row in cursor.fetchall()]
+        db.commit()
+        check_view(owner, root, None, username, 2**32 + len(data))
+        check_view(reader, nested, None, username, len(data))
+        for hidden_id in [root, *siblings]:
+            reader.request("GET", f"/nodes/{hidden_id}", status=404)
+        reader.request("GET", f"/nodes?parent_id={root}", status=404)
+        cursor.execute("DELETE FROM nodes WHERE id = ANY(%s::uuid[])", (siblings,))
+    owner.request("PATCH", f"/nodes/{file}", {"parent_id": root})
+    check_view(reader, nested, None, username, 0)
+    check_view(owner, root, None, username, len(data))
+    owner.request("DELETE", f"/nodes/{nested}/shares/{grantee['user_id']}", status=204)
+    reader.request("GET", f"/nodes/{nested}", status=404)
+    assert children(reader) == {mine, file}
+    owner.request("DELETE", f"/nodes/{file}", status=204)
+    check_view(owner, root, None, username, 0)
+    reader.request("DELETE", f"/nodes/{mine}", status=204)
+    for item in (empty, leaf):
+        owner.request("DELETE", f"/nodes/{item}", status=204)
 
 
 def check_offset(owner, path, offset, length):
@@ -610,7 +701,9 @@ def main():
     check_browser(guest, credentials)
     print("Authentication, token rotation, replay, device revocation and cookie mode passed")
     check_storage_only()
-    links.check_disabled(Client(host="no-links"), register)
+    no_links = Client(host="no-links")
+    check_registration(no_links)
+    links.check_disabled(no_links, register)
 
     folder = owner.post("/folders", CREATED, name="notes")
     root = folder["id"]
@@ -622,12 +715,13 @@ def main():
     assert children(owner, root) == {nested}
     owner.request("PATCH", f"/nodes/{root}", {"parent_id": nested}, status=409)
     owner.request("DELETE", f"/nodes/{root}", status=409)
+    grantee = {"user_id": reader_id, "username": reader_name}
+    check_folder_sizes(owner, reader, owner_name, grantee, root, nested)
     check_transfers(owner, reader, nested)
     print("Folder operations and resumable binary transfers passed")
 
     shared = check_indexing(owner, nested)
     check_index_edges(owner)
-    grantee = {"user_id": reader_id, "username": reader_name}
     check_sharing(owner, reader, owner_name, grantee, root, nested, shared)
     for node_id in (shared[0]["id"], nested, root):
         owner.request("DELETE", f"/nodes/{node_id}", status=UPDATED)

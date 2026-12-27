@@ -98,7 +98,10 @@ def check_links(owner, reader, grantee, chunk):
             assert h["X-Content-Type-Options"] == "nosniff"
             if status in (200, 206):
                 assert h["Content-Disposition"].startswith("attachment;")
-            return h, response.read()
+            payload = response.read()
+            for identity in (root_view["owner_id"], root_view["owner_username"]):
+                assert identity not in str(h) and identity.encode() not in payload
+            return h, payload
 
     def folder(name, parent=None):
         return owner.post("/folders", 201, name=name, parent_id=parent)["id"]
@@ -120,6 +123,7 @@ def check_links(owner, reader, grantee, chunk):
                 assert z.getinfo(name).is_dir() == name.endswith("/")
 
     root = folder("Public")
+    root_view = owner.get(f"/nodes/{root}")
     nested = folder("Café", root)
     empty = folder("Empty", nested)
     zero = file("zero", nested, 0)

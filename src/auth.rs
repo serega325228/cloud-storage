@@ -111,11 +111,13 @@ impl Credentials {
                 "username must be 3-64 letters, digits, dot, dash or underscore",
             ));
         }
-        // Existing accounts may have reached the former byte minimum with fewer
-        // characters. Apply the new minimum only when creating an account.
-        let length = self.password.graphemes(true).take(1025).count();
-        if length == 0 || length > 1024 || (registering && length < 12) {
-            return Err(Error::Invalid("password must be 12-1024 characters"));
+        let password = self.password.graphemes(true);
+        if registering {
+            if !(12..=20).contains(&password.take(21).count()) {
+                return Err(Error::Invalid("password must be 12-20 characters"));
+            }
+        } else if !(1..=1024).contains(&password.take(1025).count()) {
+            return Err(Error::Unauthorized);
         }
         self.username.make_ascii_lowercase();
         Ok(self)
@@ -357,25 +359,38 @@ mod tests {
         };
         let valid = validate("ABC_1.-", "é".repeat(12)).unwrap();
         assert_eq!(valid.username, "abc_1.-");
-        assert!(validate(&"a".repeat(64), "a".repeat(1024)).is_ok());
+        assert!(validate(&"a".repeat(64), "a".repeat(20)).is_ok());
         assert!(validate(&"a".repeat(65), "a".repeat(12)).is_err());
         for name in ["ab", "abc ", "a\0b", "café", "a/b"] {
             assert!(validate(name, "a".repeat(12)).is_err());
         }
-        assert!(validate("abc", "a".repeat(11)).is_err());
-        assert!(validate("abc", "é".repeat(6)).is_err());
-        assert!(validate("abc", "e\u{301}".repeat(11)).is_err());
-        assert!(validate("abc", "e\u{301}".repeat(12)).is_ok());
-        assert!(validate("abc", "界".repeat(1024)).is_ok());
-        assert!(validate("abc", "界".repeat(1025)).is_err());
+        for grapheme in ["a", "e\u{301}", "👩‍💻"] {
+            for length in [11, 21] {
+                assert!(validate("abc", grapheme.repeat(length)).is_err());
+            }
+            for length in [12, 20] {
+                let password = grapheme.repeat(length);
+                assert_eq!(
+                    validate("abc", password.clone()).unwrap().password,
+                    password
+                );
+            }
+        }
     }
 
     #[test]
     fn sign_in_preserves_legacy_multibyte_passwords() {
-        let credentials = Credentials {
-            username: "abc".into(),
-            password: "é".repeat(6),
+        let login = |length| {
+            Credentials {
+                username: "abc".into(),
+                password: "界".repeat(length),
+            }
+            .validate(false)
         };
-        assert_eq!(credentials.validate(false).unwrap().password, "é".repeat(6));
+        for length in [1, 6, 21, 1024] {
+            assert_eq!(login(length).unwrap().password, "界".repeat(length));
+        }
+        assert!(login(0).is_err());
+        assert!(login(1025).is_err());
     }
 }

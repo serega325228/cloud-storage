@@ -22,6 +22,27 @@ pub(super) fn present<'de, T: Deserialize<'de>, D: Deserializer<'de>>(
 }
 
 #[derive(Deserialize)]
+#[serde(try_from = "u8")]
+pub(super) struct SourceLimit(u8);
+
+impl Default for SourceLimit {
+    fn default() -> Self {
+        Self(5)
+    }
+}
+
+impl TryFrom<u8> for SourceLimit {
+    type Error = &'static str;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1..=20 => Ok(Self(value)),
+            _ => Err("expected source_limit of 1-20 files"),
+        }
+    }
+}
+
+#[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Input {
     query: String,
@@ -29,8 +50,8 @@ pub(super) struct Input {
     file_id: Option<Uuid>,
     #[serde(default, deserialize_with = "present")]
     node_ids: Option<Vec<Uuid>>,
-    #[serde(default, deserialize_with = "present")]
-    source_limit: Option<u8>,
+    #[serde(default)]
+    source_limit: SourceLimit,
     #[serde(default, deserialize_with = "present")]
     cursor: Option<Uuid>,
 }
@@ -65,13 +86,13 @@ impl Scope {
         Ok(allowed)
     }
 
-    fn binding(&self, query: &str, limit: Option<u8>, eligible: &[Uuid]) -> Vec<u8> {
+    fn binding(&self, query: &str, limit: u8, eligible: &[Uuid]) -> Vec<u8> {
         let mut digest = Sha256::new();
         digest.update(self.user.as_bytes());
         digest.update((query.len() as u64).to_be_bytes());
         digest.update(query.as_bytes());
         digest.update([
-            limit.unwrap_or(0),
+            limit,
             self.file.is_some() as u8,
             self.roots.as_ref().map_or(0, |v| v.len() as u8),
         ]);
@@ -111,14 +132,11 @@ impl Retrieval {
         query: &str,
         file: Option<Uuid>,
         mut roots: Option<Vec<Uuid>>,
-        limit: Option<u8>,
+        SourceLimit(limit): SourceLimit,
         cursor: Option<Uuid>,
     ) -> Result<Self> {
         let rag = state.rag()?;
         super::validate_query(query)?;
-        if limit.is_some_and(|n| !(1..=20).contains(&n)) {
-            return Err(Error::Invalid("expected source_limit of 1-20 files"));
-        }
         if let Some(ids) = &mut roots {
             if file.is_some() {
                 return Err(Error::Invalid("choose file_id or node_ids"));
@@ -145,12 +163,11 @@ impl Retrieval {
                 }
                 vector
             };
-            let selected = if let Some(n) = limit
-                && eligible.len() > n as usize
-            {
+            let limit = usize::from(limit);
+            let selected = if eligible.len() > limit {
                 Some(
                     rag.vectors
-                        .select_files(&embedding, &eligible, n as usize)
+                        .select_files(&embedding, &eligible, limit)
                         .await
                         .map_err(Error::Provider)?,
                 )
@@ -315,6 +332,23 @@ mod tests {
     }
 
     #[test]
+    fn file_limit_defaults_only_when_missing() {
+        let input: Input = serde_json::from_str(r#"{"query":"x"}"#).unwrap();
+        assert_eq!(input.source_limit.0, 5);
+        for n in [1, 2, 5, 20] {
+            let value = serde_json::json!({"query":"x","source_limit":n});
+            let input: Input = serde_json::from_value(value).unwrap();
+            assert_eq!(input.source_limit.0, n);
+        }
+        for invalid in [
+            "null", "0", "-1", "21", "256", "1.5", "true", "false", r#""2""#,
+        ] {
+            let json = format!(r#"{{"query":"x","source_limit":{invalid}}}"#);
+            assert!(serde_json::from_str::<Input>(&json).is_err(), "{json}");
+        }
+    }
+
+    #[test]
     fn continuation_distinguishes_explicit_file_and_folder_scope() {
         let id = Uuid::new_v4();
         let user = Uuid::new_v4();
@@ -328,9 +362,10 @@ mod tests {
             file: None,
             roots: Some(vec![id]),
         };
-        assert_ne!(
-            file.binding("x", None, &[id]),
-            roots.binding("x", None, &[id])
-        );
+        let binding = file.binding("x", SourceLimit::default().0, &[id]);
+        assert_ne!(binding, roots.binding("x", 5, &[id]));
+        assert_ne!(binding, file.binding("x", 2, &[id]));
+        // Older unlimited cursors encoded zero in the limit byte.
+        assert_ne!(binding, file.binding("x", 0, &[id]));
     }
 }

@@ -110,6 +110,18 @@ def check_chat(guest, owner, reader, grantee, chunk, wait_ready):
     capped = complete(reader, query=first.strip(), source_limit=1)
     assert [s["file_id"] for s in capped] == [a, a]
 
+    extras = [upload(f"note-{i}.txt", text) for i, text in enumerate([
+        "A snowy fox follows a trail of silver keys.",
+        "The missing key is hidden inside a boot.",
+        "A red fox digs a burrow underneath the oak.",
+        "Venus is the second planet from the sun.",
+    ])]
+    default = complete(reader)
+    assert len({hit["file_id"] for hit in default}) == 5
+    assert complete(reader, source_limit=5) == default
+    for file_id in extras:
+        owner.request("DELETE", f"/nodes/{file_id}", status=204)
+
     history = [{"question": str(i), "answer": "雪" * 1300} for i in range(3)] + [turn]
     single, = complete(reader, file_id=b, source_limit=20, history=history)
     assert single["file_id"] == b

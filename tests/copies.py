@@ -78,8 +78,9 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
             chunk(owner, f'/files/{item}/content', 0, data)
         return item
 
-    def submit(*ids, parent=None):
-        return reader.post('/copies', 202, node_ids=ids, parent_id=parent, request_id=str(uuid4()))
+    def submit(*ids, parent=None, **options):
+        return reader.post('/copies', 202, node_ids=ids, parent_id=parent,
+                           request_id=str(uuid4()), **options)
 
     def wait(job, status='completed'):
         deadline = time.monotonic() + 45
@@ -99,6 +100,14 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
     def children(parent):
         return {n['name']: n for n in reader.get('/nodes?parent_id=' + parent)}
 
+    def check_copy_metadata(node, total):
+        for view in (node, reader.get('/nodes/' + node['id'])):
+            assert view['owner_id'] == grantee['user_id']
+            assert view['owner_username'] == grantee['username']
+            assert view['folder_size_bytes'] == total
+            if total is not None:
+                assert view['size'] is None
+
     root = folder(owner, 'bundle')
     nested = folder(owner, 'level', root)
     folder(owner, 'empty', nested)
@@ -117,6 +126,8 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
                         ({'node_ids': []}, 400), ({'node_ids': [str(uuid4()) for _ in range(101)]}, 400),
                         ({'extra': True}, 422)]:
         reader.request('POST', '/copies', {**request, **patch}, status=code)
+    for invalid in (None, 0, 1, 'false', [], {}):
+        reader.request('POST', '/copies', {**request, 'copy_index': invalid}, status=422)
     reader.request('POST', '/copies', {k: v for k, v in request.items() if k != 'parent_id'}, status=422)
     with ThreadPoolExecutor(4) as pool:
         jobs = list(pool.map(lambda _: reader.post('/copies', 202, **request), range(4)))
@@ -127,16 +138,24 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
     owner.request('DELETE', path, status=404)
     reader.request('POST', '/copies', {**request, 'parent_id': None}, status=409)
     done = wait(job)
+    assert reader.post('/copies', 202, **request, copy_index=True) == done
+    reader.request('POST', '/copies', {**request, 'copy_index': False}, status=409)
     assert done['completed_items'] == done['total_items'] == 5
     assert reader.get('/copies?limit=1&offset=0') == [done]
     assert json.loads(reader.request('DELETE', path)[1]) == done
     new_root, = done['root_ids']
-    assert children(target)['bundle (1)']['id'] == new_root
+    bundles = children(target)
+    assert bundles['bundle (1)']['id'] == new_root
+    check_copy_metadata(bundles['bundle (1)'], len(data))
+    check_copy_metadata(bundles['bundle'], 0)
     assert set(children(new_root)) == {'level'}
     copied = children(children(new_root)['level']['id'])
     assert set(copied) == {'zero', 'empty', 'sample.txt'}
     assert not children(copied['empty']['id']) and not contents(reader, copied['zero']['id'])
     node = copied['sample.txt']
+    check_copy_metadata(copied['empty'], 0)
+    check_copy_metadata(node, None)
+    assert node['size'] == len(data)
     assert node['owner_id'] == grantee['user_id'] and node['index_status'] == 'disabled'
     assert node['index_method'] == 'text' and node['id'] != file
     dest = node['id']
@@ -145,6 +164,7 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
     assert contents(reader, dest) == data
     assert reader.request('GET', f'/files/{dest}/content', status=206, Range='bytes=-113')[1] == data[-113:]
     reader.request('PATCH', f'/nodes/{dest}', {'parent_id': None, 'name': 'sample.txt'})
+    check_copy_metadata(children(target)['bundle (1)'], 0)
     other, = wait(submit(file))['root_ids']
     assert reader.get('/nodes/' + other)['name'] == 'sample (1).txt'
     reader.request('DELETE', '/nodes/' + other, status=204)
@@ -157,7 +177,7 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
     with db, db.cursor() as cur:
         for action in ('cancel', 'revoke'):
             cur.execute('SELECT pg_advisory_lock(193711,1)')
-            active = submit(file)
+            active = submit(file, copy_index=False)
             cur.execute('SELECT dest_id FROM copy_items WHERE job_id=%s FOR UPDATE', (active['id'],))
             hidden, = cur.fetchone()
             cur.execute('SELECT pg_advisory_unlock(193711,1)')
@@ -168,6 +188,9 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
                 time.sleep(0.05)
             reader.request('GET', '/nodes/' + hidden, status=404)
             reader.request('GET', f'/files/{hidden}/content', status=404)
+            retry = dict(request_id=active['request_id'], node_ids=[file], parent_id=None)
+            assert reader.post('/copies', 202, **retry, copy_index=False)['id'] == active['id']
+            reader.request('POST', '/copies', retry, status=409)
             if action == 'cancel':
                 reader.request('DELETE', status_path)
             else:
@@ -213,7 +236,59 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
                     'WHERE nodes.id=%s', (original,))
         username, = cur.fetchone()
     reader.post(f'/nodes/{target}/shares', username=username)
-    copied_tree = wait(submit(source, original, parent=target))
+    # Declining applies both to a standalone ready file and to the entire
+    # mixed tree. Allow unrelated background vector deletions, not reads/writes.
+    before = generation(db, original) if wait_ready else None
+    no_index = dict(request_id=str(uuid4()), node_ids=[source, original],
+                    parent_id=target, copy_index=False)
+    calls = VectorProxy.calls = []
+    try:
+        tree = wait(reader.post('/copies', 202, **no_index))
+        standalone, = wait(submit(original, parent=target, copy_index=False))['root_ids']
+    finally:
+        VectorProxy.calls = None
+    for _, path, body in calls:
+        assert '/points/delete?' in path, path
+        assert original.encode() not in body and standalone.encode() not in body
+    assert reader.post('/copies', 202, **no_index) == tree
+    reader.request('POST', '/copies', {**no_index, 'copy_index': True}, status=409)
+    assert tree['total_items'] == 67
+    plain_root, = tree['root_ids']
+    listed = children(target)
+    assert listed['deep']['id'] == plain_root and listed['copy.txt']['id'] == standalone
+    total = 2 * len(text) + len(b'bad')
+    check_copy_metadata(listed['deep'], total)
+    check_copy_metadata(listed['copy.txt'], None)
+    assert owner.get('/nodes/' + plain_root)['owner_username'] == grantee['username']
+    ancestor = plain_root
+    for _ in range(62):
+        ancestor = children(ancestor)['sub']['id']
+    plain_files = children(ancestor)
+    assert set(plain_files) == {'copy.txt', 'blank.txt', 'unindexed.txt', 'broken.txt'}
+    for item in [listed['copy.txt'], *plain_files.values()]:
+        assert item['index_method'] == 'text' and item['index_status'] == 'disabled'
+        assert not item['index_error']
+    declined = plain_files['copy.txt']['id']
+    assert all(declined.encode() not in body for _, _, body in calls)
+    assert contents(reader, declined) == contents(reader, standalone) == text
+    with db, db.cursor() as cur:
+        cur.execute('SELECT EXISTS(SELECT FROM copy_items WHERE job_id=%s) OR '
+                    'EXISTS(SELECT FROM file_chunks WHERE file_id IN (%s,%s)) OR '
+                    'EXISTS(SELECT FROM nodes WHERE id IN (%s,%s) AND index_version IS NOT NULL)',
+                    (tree['id'], declined, standalone, declined, standalone))
+        assert not cur.fetchone()[0]
+    if wait_ready:
+        assert not points(declined) and not points(standalone)
+        scoped = dict(query='Where is the coral telescope?', file_id=declined)
+        assert not reader.post('/search', **scoped)
+        reader.request('POST', f'/files/{declined}/index', status=202)
+        wait_ready(reader, declined)
+        assert reader.post('/search', **scoped)
+        assert generation(db, original)[:3] == before[:3]
+    assert contents(owner, original) == text
+    copied_tree = wait(submit(source, original, parent=target, copy_index=True))
+    check_copy_metadata(children(target)['deep (1)'], total)
+    assert reader.get('/nodes/' + target)['folder_size_bytes'] == 2 * total + len(text)
     ancestor, = copied_tree['root_ids']
     assert copied_tree['total_items'] == 67
     for _ in range(62):
@@ -228,6 +303,8 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
     assert reader.get(f'/nodes/{copied_file}/shares') == []
     reader.request('PATCH', f'/nodes/{copied_file}', {'parent_id': None})
     owner.request('GET', f'/files/{copied_file}/content', status=404)
+    owner.request('GET', '/nodes/' + copied_file, status=404)
+    assert reader.get('/nodes/' + target)['folder_size_bytes'] == 2 * total
     if not wait_ready:
         assert fresh['index_error']
         reader.request('POST', f'/files/{copied_file}/index', status=503)

@@ -38,6 +38,12 @@ struct Request {
     node_ids: Vec<Uuid>,
     #[serde(deserialize_with = "Option::deserialize")]
     parent_id: Option<Uuid>,
+    #[serde(default = "legacy_copy_index")]
+    copy_index: bool,
+}
+
+fn legacy_copy_index() -> bool {
+    true
 }
 
 impl Request {
@@ -142,15 +148,27 @@ async fn create(
     let fingerprint = request.fingerprint()?;
     let mut tx = state.pool.begin().await?;
     let id = Uuid::new_v4();
-    let inserted = sqlx::query("INSERT INTO copy_jobs(id,requester_id,request_id,fingerprint,parent_id) VALUES ($1,$2,$3,$4,$5) ON CONFLICT(requester_id,request_id) DO NOTHING")
-        .bind(id).bind(user.id).bind(request.request_id).bind(&fingerprint).bind(request.parent_id).execute(&mut *tx).await?;
+    let inserted = sqlx::query(
+        "INSERT INTO copy_jobs(id,requester_id,request_id,fingerprint,parent_id,copy_index)
+         VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT(requester_id,request_id) DO NOTHING",
+    )
+    .bind(id)
+    .bind(user.id)
+    .bind(request.request_id)
+    .bind(&fingerprint)
+    .bind(request.parent_id)
+    .bind(request.copy_index)
+    .execute(&mut *tx)
+    .await?;
     let job = if inserted.rows_affected() == 0 {
         sqlx::query_as(
-            "SELECT * FROM copy_jobs WHERE requester_id=$1 AND request_id=$2 AND fingerprint=$3",
+            "SELECT * FROM copy_jobs WHERE requester_id=$1 AND request_id=$2
+             AND fingerprint=$3 AND copy_index=$4",
         )
         .bind(user.id)
         .bind(request.request_id)
         .bind(fingerprint)
+        .bind(request.copy_index)
         .fetch_optional(&mut *tx)
         .await?
         .ok_or(Error::Conflict("request ID already used"))?
@@ -244,6 +262,25 @@ mod tests {
                 .is_err()
         );
     }
+    #[test]
+    fn copy_choice_defaults_only_when_absent_and_keeps_legacy_fingerprint() {
+        let id = Uuid::new_v4();
+        let mut input = serde_json::json!({"request_id": id, "node_ids": [id], "parent_id": null});
+        let legacy = serde_json::from_value::<Request>(input.clone()).unwrap();
+        assert!(legacy.copy_index);
+        let fingerprint = Sha256::new()
+            .chain_update([0])
+            .chain_update(id.as_bytes())
+            .finalize();
+        assert_eq!(legacy.fingerprint().unwrap(), &fingerprint[..]);
+        input["copy_index"] = false.into();
+        let declined = serde_json::from_value::<Request>(input.clone()).unwrap();
+        assert!(!declined.copy_index);
+        assert_eq!(declined.fingerprint().unwrap(), &fingerprint[..]);
+        input["copy_index"] = serde_json::Value::Null;
+        assert!(serde_json::from_value::<Request>(input).is_err());
+    }
+
     #[test]
     fn bounds_tree_even_with_overlapping_selections() {
         let mut rows = Vec::new();

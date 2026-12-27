@@ -21,6 +21,7 @@ class VectorProxy(BaseHTTPRequestHandler):
 
     gate = None
     clone_gate = None
+    calls = None
 
     @classmethod
     def pause_clone(cls, *, canceled=False):
@@ -33,6 +34,8 @@ class VectorProxy(BaseHTTPRequestHandler):
 
     def forward(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if (calls := self.calls) is not None:
+            calls.append((self.command, self.path, body))
         gate = self.clone_gate
         canceled = False
         if gate and self.command == "PUT" and self.path.endswith("/points?wait=true"):
@@ -248,6 +251,9 @@ def _check_cursors(owner, reader, root, nested, long, other, grantee, wait_ready
         assert cursor
         return {**request, "cursor": cursor}
 
+    default = begin(node_ids=[root])
+    assert reader.post(V2, **default, source_limit=5)["hits"][0]["rank"] == 21
+    reader.request("POST", V2, {**default, "source_limit": 20}, status=409)
     request = begin(node_ids=[root], source_limit=2)
     # Both accounts can read precisely the same subtree.
     owner.request("POST", V2, request, status=409)
@@ -316,7 +322,14 @@ def check_v2(guest, owner, reader, grantee, chunk, wait_ready):
     name = "études-0.txt"
     long = upload(root, name, "".join(f"Observation {i}: {QUERY} " for i in range(220)))
     excerpt = "Café déjà vu — 東京\nПривет, мир!"
-    tied = [upload(nested, f"études-{i}.txt", excerpt) for i in range(22)]
+    # Five distinct passages per file keep even the default nested scope paged.
+    # The short exact match leaves room in chat for evidence past rank 20.
+    paragraphs = [
+        f"Recipe {i}: " + "Peel the potatoes and mash with butter. " * 11 + "Serve immediately."
+        for i in range(4)
+    ] + [excerpt]
+    text = "\n\n".join(paragraphs)
+    tied = [upload(nested, f"études-{i}.txt", text) for i in range(22)]
     for file_id in [long, *tied]:
         wait_ready(owner, file_id)
     owner.post(f"/nodes/{root}/shares", (200, 201), username=grantee["username"])
@@ -338,30 +351,37 @@ def check_v2(guest, owner, reader, grantee, chunk, wait_ready):
     pair = _pages(reader, node_ids=[long, tied[0]], source_limit=2)
     assert all(hit["file_id"] == long for hit in pair[:3])
     check_long([hit for hit in pair if hit["file_id"] == long])
-    single, = [hit for hit in pair if hit["file_id"] != long]
-    assert single["file_id"] == tied[0] and single["name"] == name and single["text"] == excerpt
+    other = [hit for hit in pair if hit["file_id"] != long]
+    assert all(hit["file_id"] == tied[0] and hit["name"] == name for hit in other)
+    assert Counter(hit["text"] for hit in other) == Counter(paragraphs)
 
-    # Identical embeddings straddle the page boundary. Neither overlapping roots
-    # nor switching to the global allow-list may duplicate or reorder these ties.
-    scoped = _pages(reader, node_ids=[root, nested, tied[0]])
-    check_long([hit for hit in scoped if hit["file_id"] == long])
-    short = [hit for hit in scoped if hit["file_id"] != long]
-    assert Counter(hit["file_id"] for hit in short) == Counter(tied)
-    assert all(hit["text"] == excerpt for hit in short)
-    assert len({hit["score"] for hit in short}) == 1
-    order = [hit["file_id"] for hit in short]
-    assert [hit["file_id"] for hit in _pages(reader, node_ids=[nested])] == order
-    global_hits = _pages(reader)
-    assert [hit["file_id"] for hit in global_hits if hit["file_id"] in tied] == order
-    check_long([hit for hit in global_hits if hit["file_id"] == long])
-    # Short matching passages fit beyond the first retrieval page; the long
-    # file then forces chat to stop before the remaining evidence runs out.
-    evidence = chat.complete(reader, query=excerpt, limited=True)
-    assert {hit["file_id"] for hit in evidence[:len(tied)]} == set(tied)
-    capped = _pages(reader, node_ids=[root], source_limit=20)
-    assert len({hit["file_id"] for hit in capped}) == 20
-    check_long([hit for hit in capped if hit["file_id"] == long])
-    assert len(capped) == sum(passages.values()) + 19
+    def check_selection(hits, limit):
+        check_long([hit for hit in hits if hit["file_id"] == long])
+        rest = [hit for hit in hits if hit["file_id"] != long]
+        selected = {hit["file_id"] for hit in rest}
+        assert len(selected) == limit - 1 and selected <= set(tied)
+        assert Counter((hit["file_id"], hit["text"]) for hit in rest) == Counter(
+            (file_id, paragraph) for file_id in selected for paragraph in paragraphs
+        )
+
+    # Equal scores at the group cutoff allow any tied file. Compare the exact
+    # passage order against a search constrained to the chosen IDs.
+    roots = [root, nested, tied[0]]
+    default = _pages(reader, node_ids=roots)
+    check_selection(default, 5)
+    check_selection(_pages(reader, node_ids=roots, source_limit=5), 5)
+    check_selection(_pages(reader), 5)
+    check_selection(_pages(reader, node_ids=roots, source_limit=2), 2)
+    capped = _pages(reader, node_ids=roots, source_limit=20)
+    check_selection(capped, 20)
+    chosen = sorted({hit["file_id"] for hit in capped})
+    assert _pages(reader, node_ids=chosen, source_limit=20) == capped
+    assert any(capped[i - 1]["score"] == capped[i]["score"] for i in range(20, len(capped), 20))
+
+    evidence = chat.complete(reader, query=excerpt, source_limit=20, limited=True)
+    assert len(evidence) > 20
+    assert len({hit["file_id"] for hit in evidence[:20]}) == 20
+    assert all(hit["text"] == excerpt for hit in evidence[:20])
 
     legacy = reader.post("/search", query=QUERY, file_id=long)
     assert len(legacy) == 5

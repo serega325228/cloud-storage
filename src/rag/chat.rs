@@ -15,8 +15,8 @@ pub(super) struct Chat {
     query: String,
     #[serde(default, deserialize_with = "super::v2::present")]
     file_id: Option<Uuid>,
-    #[serde(default, deserialize_with = "super::v2::present")]
-    source_limit: Option<u8>,
+    #[serde(default)]
+    source_limit: super::v2::SourceLimit,
     #[serde(default)]
     history: Vec<HistoryTurn>,
 }

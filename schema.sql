@@ -6,4 +6,5 @@ BEGIN;
 \ir migrations/202612260002_copies_and_links.sql
 \ir migrations/202612270001_index_clone.sql
 \ir migrations/202612270002_search_cursors.sql
+\ir migrations/202612270003_copy_index.sql
 COMMIT;

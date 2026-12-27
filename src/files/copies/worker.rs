@@ -18,6 +18,7 @@ struct Lease {
     id: Uuid,
     requester_id: Uuid,
     parent_id: Option<Uuid>,
+    copy_index: bool,
 }
 
 #[derive(FromRow)]
@@ -103,7 +104,8 @@ async fn stage(state: &Shared, lease: &Lease) -> Result<Vec<Item>> {
             .storage
             .copy_file(item.source_id, item.dest_id, size as u64)
             .await?;
-        if let Some(version) = version
+        if lease.copy_index
+            && let Some(version) = version
             && (1..=crate::files::MAX_INDEX_BYTES).contains(&size)
             && extract::method(&item.name).is_some()
         {
@@ -183,10 +185,12 @@ async fn publish(pool: &PgPool, lease: &Lease, items: &[Item]) -> Result<()> {
         SELECT dest_id,$2,dest_parent,name,CASE WHEN size IS NULL THEN 'folder' ELSE 'file' END,size,true,m.method
         FROM copy_items JOIN unnest($3::uuid[],$4::text[]) m(dest_id,method) USING(dest_id) WHERE job_id=$1")
         .bind(id).bind(user).bind(children).bind(methods).execute(&mut *tx).await?;
-    sqlx::query(include_str!("publish_indexes.sql"))
-        .bind(id)
-        .execute(&mut *tx)
-        .await?;
+    if lease.copy_index {
+        sqlx::query(include_str!("publish_indexes.sql"))
+            .bind(id)
+            .execute(&mut *tx)
+            .await?;
+    }
     clone::discard(&mut tx, id, false).await?;
     sqlx::query("UPDATE copy_jobs SET status='completed',root_ids=$2,completed_items=total_items,
         finished_at=clock_timestamp(),lease_until=NULL,parent_id=NULL WHERE id=$1 AND lease_until>clock_timestamp() RETURNING id")
@@ -261,6 +265,59 @@ mod tests {
             "storage"
         );
         assert_eq!(failure(Error::TooLarge), "capacity");
+    }
+
+    #[tokio::test]
+    #[ignore = "requires CLOUD_STORAGE_TEST_DATABASE_URL pointing to disposable PostgreSQL"]
+    async fn legacy_jobs_keep_their_choice_across_migration_and_lease_expiry() {
+        let db = crate::storage::Database::new().await;
+        let pool = &db.pool;
+        // Restore the pre-choice table in this isolated test schema.
+        sqlx::raw_sql(
+            "ALTER TABLE copy_jobs DROP COLUMN copy_index;
+             INSERT INTO users VALUES (gen_random_uuid(),'recipient','');
+             INSERT INTO copy_jobs(id,requester_id,request_id,fingerprint)
+             SELECT gen_random_uuid(),id,gen_random_uuid(),'legacy' FROM users;",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::raw_sql(include_str!(
+            "../../../migrations/202612270003_copy_index.sql"
+        ))
+        .execute(pool)
+        .await
+        .unwrap();
+        let legacy = claim(pool).await.unwrap().unwrap();
+        assert!(legacy.copy_index);
+        sqlx::query(
+            "INSERT INTO copy_jobs(id,requester_id,request_id,fingerprint,copy_index)
+             SELECT gen_random_uuid(),id,gen_random_uuid(),'new',false FROM users",
+        )
+        .execute(pool)
+        .await
+        .unwrap();
+        sqlx::query("UPDATE copy_jobs SET lease_until=now() WHERE status='running'")
+            .execute(pool)
+            .await
+            .unwrap();
+        let bytes_only = claim(pool).await.unwrap().unwrap();
+        assert!(!bytes_only.copy_index);
+        sqlx::query("UPDATE copy_jobs SET lease_until=now(),cancel_requested=true WHERE id=$1")
+            .bind(bytes_only.id)
+            .execute(pool)
+            .await
+            .unwrap();
+        assert!(claim(pool).await.unwrap().is_none());
+        assert!(publish(pool, &bytes_only, &[]).await.is_err());
+        let job: Job = sqlx::query_as("SELECT * FROM copy_jobs WHERE id=$1")
+            .bind(bytes_only.id)
+            .fetch_one(pool)
+            .await
+            .unwrap();
+        assert_eq!(job.status, "canceled");
+        assert!(job.root_ids.is_empty());
+        db.close().await;
     }
 
     #[tokio::test]
