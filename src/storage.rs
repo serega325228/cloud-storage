@@ -1,3 +1,4 @@
+mod copy;
 mod recovery;
 
 use std::path::PathBuf;
@@ -18,6 +19,8 @@ use uuid::Uuid;
 use crate::error::{Result, ServiceError as Error};
 
 pub(crate) use recovery::Maintenance;
+#[cfg(test)]
+pub(crate) use recovery::tests::Database;
 
 pub enum MetadataMode {
     Postgres,
@@ -37,6 +40,8 @@ enum Backend {
 
 pub struct Storage {
     backend: Backend,
+    pool: PgPool,
+    root: PathBuf,
     pub max_upload: i64,
 }
 
@@ -60,7 +65,7 @@ impl Storage {
                     .await?;
                 let metadata = PostgresInfoStore::new(metadata_pool).with_publication_handoff();
                 let store =
-                    FileStore::with_info_store(root, metadata.clone()).with_single_file_layout();
+                    FileStore::with_info_store(&root, metadata.clone()).with_single_file_layout();
                 let namespace = store.namespace().await.context(
                     "open PostgreSQL-backed volume; existing JSON volumes require STORAGE_METADATA=json and an explicit cutover",
                 )?;
@@ -87,7 +92,7 @@ impl Storage {
                     );
                 }
                 let metadata = FileInfoStore::new(&root);
-                let store = FileStore::new(root);
+                let store = FileStore::new(&root);
                 let namespace = store.namespace().await?;
                 Backend::Json(Volume {
                     store,
@@ -98,6 +103,8 @@ impl Storage {
         };
         Ok(Self {
             backend,
+            pool: pool.clone(),
+            root,
             max_upload,
         })
     }
@@ -172,6 +179,7 @@ async fn bind_volume(pool: &PgPool, namespace: Uuid) -> anyhow::Result<()> {
         "INSERT INTO storage_volume(namespace)
          SELECT $1 WHERE NOT EXISTS (SELECT FROM nodes WHERE kind = 'file')
              AND NOT EXISTS (SELECT FROM purge_queue)
+             AND NOT EXISTS (SELECT FROM copy_items WHERE size IS NOT NULL)
          ON CONFLICT (singleton) DO NOTHING",
     )
     .bind(namespace)
@@ -312,9 +320,12 @@ impl Volume<PostgresInfoStore> {
 }
 
 async fn project_node(db: &mut PgConnection, id: Uuid, size: u64) -> Result<bool> {
+    // A copy handoff only marks the Fileloft payload durable. Recovery may
+    // acknowledge it before verification; only the job publishes the tree.
     let updated = sqlx::query_scalar::<_, i64>(
         "UPDATE nodes SET complete = true, index_status = CASE WHEN index_status = 'pending'
          THEN 'queued' ELSE index_status END WHERE id = $1 AND kind = 'file' AND NOT complete
+         AND NOT EXISTS (SELECT FROM copy_items WHERE dest_id = $1)
          RETURNING size",
     )
     .bind(id)

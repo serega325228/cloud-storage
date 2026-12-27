@@ -13,14 +13,14 @@ use tokio::{fs, io::AsyncReadExt};
 use super::*;
 use crate::storage::MetadataMode;
 
-struct Database {
-    pool: PgPool,
+pub(crate) struct Database {
+    pub(crate) pool: PgPool,
     admin: PgPool,
     schema: String,
 }
 
 impl Database {
-    async fn new() -> Self {
+    pub(crate) async fn new() -> Self {
         let options: PgConnectOptions = std::env::var("CLOUD_STORAGE_TEST_DATABASE_URL")
             .expect("provide a disposable PostgreSQL instance")
             .parse()
@@ -49,7 +49,7 @@ impl Database {
         }
     }
 
-    async fn close(self) {
+    pub(crate) async fn close(self) {
         self.pool.close().await;
         sqlx::query(AssertSqlSafe(format!(
             "DROP SCHEMA {} CASCADE",
@@ -58,6 +58,16 @@ impl Database {
         .execute(&self.admin)
         .await
         .unwrap();
+    }
+}
+
+impl Database {
+    pub(crate) async fn reconcile(&self, storage: &Storage) {
+        let pass = Maintenance::default()
+            .reconcile(storage, &self.pool)
+            .await
+            .unwrap();
+        assert_eq!(pass.failures, 0);
     }
 }
 

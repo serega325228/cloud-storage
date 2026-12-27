@@ -6,6 +6,7 @@ use tokio::sync::{Notify, Semaphore};
 use crate::{
     auth::Tokens,
     error::{Result, ServiceError},
+    files::links::Links,
     rag::Rag,
     storage::Storage,
 };
@@ -16,6 +17,7 @@ pub struct AppState {
     pub pool: PgPool,
     pub storage: Storage,
     pub tokens: Tokens,
+    pub links: Links,
     pub rag: Option<Rag>,
     pub work: Notify,
     pub password_slots: Arc<Semaphore>,

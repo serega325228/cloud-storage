@@ -15,7 +15,7 @@ use crate::{
 };
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;
 
 const BATCH: u32 = 32;
 
@@ -210,8 +210,10 @@ async fn purge_payloads(storage: &Storage, pool: &PgPool, pass: &mut Pass) -> Re
     for _ in 0..BATCH {
         let pending: Option<(Uuid, bool)> = sqlx::query_as(
             "UPDATE purge_queue SET retry_at = now() + interval '1 minute'
-             WHERE file_id = (SELECT file_id FROM purge_queue WHERE payload AND retry_at <= now()
-                 ORDER BY retry_at LIMIT 1 FOR UPDATE SKIP LOCKED)
+             WHERE file_id = (SELECT q.file_id FROM purge_queue q WHERE q.payload AND q.retry_at <= now()
+                 AND NOT EXISTS (SELECT FROM copy_items WHERE dest_id = q.file_id)
+                 AND NOT EXISTS (SELECT FROM nodes WHERE id = q.file_id)
+                 ORDER BY q.retry_at LIMIT 1 FOR UPDATE OF q SKIP LOCKED)
              RETURNING file_id, vectors",
         )
         .fetch_optional(pool)

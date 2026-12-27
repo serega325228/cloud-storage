@@ -7,6 +7,8 @@ use crate::storage::MetadataMode;
 
 pub struct Config {
     pub bind: SocketAddr,
+    pub public_link_base: Option<String>,
+    pub public_link_bind: SocketAddr,
     pub database: String,
     pub root: PathBuf,
     pub storage_metadata: MetadataMode,
@@ -50,6 +52,21 @@ fn endpoint(key: &str, default: &str) -> Result<String> {
         "invalid {key}"
     );
     Ok(value.trim_end_matches('/').to_owned())
+}
+
+fn link_origin(value: String) -> Result<String> {
+    let url = Url::parse(&value).context("invalid PUBLIC_LINK_BASE_URL")?;
+    ensure!(
+        url.scheme() == "https"
+            && url.host().is_some()
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none()
+            && url.path() == "/",
+        "PUBLIC_LINK_BASE_URL must be an HTTPS origin"
+    );
+    Ok(url.origin().ascii_serialization())
 }
 
 impl Model {
@@ -97,6 +114,12 @@ impl Config {
             _ => anyhow::bail!("STORAGE_METADATA must be postgres or json"),
         };
         Ok(Self {
+            public_link_base: secret("PUBLIC_LINK_BASE_URL")
+                .map(link_origin)
+                .transpose()?,
+            public_link_bind: setting("PUBLIC_LINK_BIND_ADDR", "127.0.0.1:3001")
+                .parse()
+                .context("invalid PUBLIC_LINK_BIND_ADDR")?,
             bind: setting("BIND_ADDR", "127.0.0.1:3000")
                 .parse()
                 .context("invalid BIND_ADDR")?,
@@ -109,5 +132,28 @@ impl Config {
                 .context("set JWT_SECRET to a private random secret")?,
             ai: ai_enabled.then(AiConfig::load).transpose()?,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn public_links_require_dedicated_https_origin() {
+        assert_eq!(
+            link_origin("https://downloads.test:444/".into()).unwrap(),
+            "https://downloads.test:444"
+        );
+        for bad in [
+            "http://downloads.test",
+            "https://user:pass@downloads.test",
+            "https://downloads.test/subpath",
+            "https://downloads.test/?key=x",
+            "https://downloads.test/#fragment",
+            "downloads.test",
+        ] {
+            assert!(link_origin(bad.into()).is_err());
+        }
     }
 }

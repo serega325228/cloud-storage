@@ -328,10 +328,12 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "argon2",
+ "async-stream",
  "axum",
  "axum-extra",
  "base64 0.22.1",
  "chrono",
+ "crc",
  "dotenvy",
  "fileloft-core",
  "fileloft-info-postgres",
@@ -343,6 +345,7 @@ dependencies = [
  "reqwest",
  "rig-core",
  "rig-reqwest",
+ "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -353,6 +356,7 @@ dependencies = [
  "tokio",
  "tokio-util",
  "tower_governor",
+ "unicode-normalization",
  "unicode-segmentation",
  "uuid",
 ]

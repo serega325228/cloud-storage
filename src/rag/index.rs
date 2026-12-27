@@ -108,8 +108,8 @@ async fn process_one(state: &Shared) -> Result<bool> {
         .await
         .context("indexing timed out")
         .and_then(|r| r);
-    if let Err(error) = result {
-        eprintln!("indexing {}: {error:#}", job.id);
+    if result.is_err() {
+        eprintln!("indexing failed: {}", job.id);
         sqlx::query(
             "UPDATE nodes SET index_status = 'failed', index_error = $3, index_started_at = NULL
             WHERE id = $1 AND index_version = $2 AND index_status = 'processing'",
@@ -147,12 +147,12 @@ async fn purge_vectors(state: &Shared) -> Result<bool> {
 
 pub async fn worker(state: Shared) {
     loop {
-        let purged = purge_vectors(&state).await.unwrap_or_else(|e| {
-            eprintln!("vector cleanup: {e:#}");
+        let purged = purge_vectors(&state).await.unwrap_or_else(|_| {
+            eprintln!("vector cleanup failed");
             false
         });
-        let indexed = process_one(&state).await.unwrap_or_else(|e| {
-            eprintln!("index queue: {e:#}");
+        let indexed = process_one(&state).await.unwrap_or_else(|_| {
+            eprintln!("index queue unavailable");
             false
         });
         if !purged && !indexed {

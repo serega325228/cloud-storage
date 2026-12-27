@@ -137,32 +137,48 @@ pub async fn download(
     if !node.complete {
         return Err(Error::Conflict("upload incomplete"));
     }
+    attachment(&state, id, &node.name, size, &headers).await
+}
+
+pub(super) fn disposition(name: &str) -> String {
+    format!(
+        "attachment; filename*=UTF-8''{}",
+        utf8_percent_encode(name, NON_ALPHANUMERIC)
+    )
+}
+
+pub(super) async fn attachment(
+    state: &Shared,
+    id: Uuid,
+    name: &str,
+    size: u64,
+    headers: &HeaderMap,
+) -> Result<Response> {
     let mut response = Response::builder()
         .header(header::ACCEPT_RANGES, "bytes")
         .header(header::CONTENT_TYPE, "application/octet-stream")
-        .header(
-            header::CONTENT_DISPOSITION,
-            format!(
-                "attachment; filename*=UTF-8''{}",
-                utf8_percent_encode(&node.name, NON_ALPHANUMERIC)
-            ),
-        )
+        .header(header::CONTENT_DISPOSITION, disposition(name))
         .header(header::CACHE_CONTROL, "private, no-store")
         .header("x-content-type-options", "nosniff");
     let body = if let Some(range) = headers.get(header::RANGE) {
-        let unsatisfiable = || {
-            (
-                StatusCode::RANGE_NOT_SATISFIABLE,
-                [(header::CONTENT_RANGE, format!("bytes */{size}"))],
-            )
-                .into_response()
+        let unsatisfiable = |response: axum::http::response::Builder| {
+            response
+                .status(StatusCode::RANGE_NOT_SATISFIABLE)
+                .header(header::CONTENT_RANGE, format!("bytes */{size}"))
+                .body(Body::empty())
+                .map_err(|error| Error::Internal(error.into()))
         };
-        let Some(requested) = range.to_str().ok().and_then(byte_range) else {
-            return Ok(unsatisfiable());
+        let Some(requested) = range
+            .to_str()
+            .ok()
+            .and_then(byte_range)
+            .filter(|_| headers.get_all(header::RANGE).iter().count() == 1)
+        else {
+            return unsatisfiable(response);
         };
         let content = match state.storage.range(id, requested).await {
             Err(TusError::RangeNotSatisfiable { size: actual }) if actual == size => {
-                return Ok(unsatisfiable());
+                return unsatisfiable(response);
             }
             Err(TusError::RangeNotSatisfiable { .. } | TusError::UploadNotReadyForDownload) => {
                 return Err(Error::Conflict("stored size mismatch"));
@@ -203,6 +219,10 @@ mod tests {
         assert_eq!(resolve("bytes=8-", 9), Some((8, 1)));
         assert_eq!(resolve("bytes=1-9", 9), Some((1, 8)));
         assert_eq!(resolve("bytes=0-", 0), None);
+        assert_eq!(resolve("bytes=0-262143", 0), None);
+        assert_eq!(resolve("bytes=0-262143", 7), Some((0, 7)));
+        assert_eq!(resolve("bytes=0-262143", 262_144), Some((0, 262_144)));
+        assert_eq!(resolve("bytes=0-262143", 262_145), Some((0, 262_144)));
         for value in ["bytes=-0", "bytes=4-1", "bytes=9-", "bytes=0-1,4-5"] {
             assert_eq!(resolve(value, 9), None);
         }

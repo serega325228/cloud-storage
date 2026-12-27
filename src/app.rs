@@ -42,6 +42,7 @@ pub async fn run() -> anyhow::Result<()> {
         pool,
         storage,
         tokens,
+        links: files::links::Links::new(config.public_link_base),
         rag: config
             .ai
             .map(|ai| {
@@ -73,6 +74,9 @@ pub async fn run() -> anyhow::Result<()> {
     tokio::select! {
         result = axum::serve(listener, app).into_future() => result?,
         result = worker => result?,
+         () = files::copy_worker(&state) => (),
+         result = files::links::serve(config.public_link_bind, state.clone()) => result?,
+         () = files::links::cleanup(&state.pool) => (),
         () = maintenance.run(&state) => (),
         () = db::expire_sessions(&state.pool) => (),
     }

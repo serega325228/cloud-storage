@@ -6,7 +6,8 @@ pub async fn get_pool(db_url: &str) -> Result<PgPool> {
         .max_connections(16)
         .connect(db_url)
         .await?;
-    sqlx::query("SELECT 'refresh_sessions'::regclass, 'refresh_tokens'::regclass, 'nodes'::regclass, payload FROM purge_queue LIMIT 0")
+    sqlx::query("SELECT 'refresh_sessions'::regclass, 'refresh_tokens'::regclass, 'nodes'::regclass,
+        'copy_jobs'::regclass, 'copy_items'::regclass, 'share_links'::regclass, payload FROM purge_queue LIMIT 0")
         .execute(&pool)
         .await
         .context("missing or incompatible development schema; schema.sql is for empty databases only")?;

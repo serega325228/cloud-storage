@@ -1,3 +1,5 @@
+mod copies;
+pub(crate) mod links;
 mod models;
 mod sharing;
 mod transfer;
@@ -20,11 +22,14 @@ use crate::{
     extract,
     state::Shared,
 };
+pub(crate) use copies::worker as copy_worker;
 pub(crate) use models::MAX_INDEX_BYTES;
 use models::{Edit, NewFile, NewFolder, Node, validate_index, validate_name, visible};
 
 pub fn routes() -> Router<Shared> {
     Router::new()
+        .merge(copies::routes())
+        .merge(links::owner_routes())
         .route("/folders", post(create_folder))
         .route("/files", post(create_file))
         .route("/files/index-method", get(index_method))

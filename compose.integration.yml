@@ -57,7 +57,10 @@ services:
     environment:
       DATABASE_URL: postgresql://postgres:integration@postgres/integration
       JWT_SECRET: integration-only-private-disposable-signing-key
-      QDRANT_URL: http://qdrant:6333
+      STORAGE_METADATA: json
+      PUBLIC_LINK_BASE_URL: https://ai-links.test
+      PUBLIC_LINK_BIND_ADDR: 0.0.0.0:3001
+      QDRANT_URL: http://integration:6333
       EMBEDDING_BASE_URL: http://embeddings:8080/v1
       EMBEDDING_MODEL: bge-small
       EMBEDDING_API_KEY: *embedding-key
@@ -79,11 +82,54 @@ services:
       DATABASE_URL: postgresql://postgres:integration@offline-db/integration
       JWT_SECRET: offline-integration-only-private-disposable-key
       AI_ENABLED: "false"
+      PUBLIC_LINK_BASE_URL: https://links.test
+      PUBLIC_LINK_BIND_ADDR: 0.0.0.0:3001
+
+  downloads:
+    build: tests
+    depends_on: [api, storage-only]
+    networks:
+      default:
+        aliases: [ai-links.test]
+      offline:
+        aliases: [links.test]
+    volumes:
+      - certs:/certs
+    command:
+      - /bin/sh
+      - -ec
+      - |
+        openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=links.test \
+          -addext 'subjectAltName=DNS:links.test,DNS:ai-links.test' \
+          -keyout /tmp/key.pem -out /certs/ca.crt 2>/dev/null
+        exec nginx -c /downloads.conf -g 'daemon off;'
+    healthcheck:
+      test: [CMD-SHELL, "openssl s_client -connect 127.0.0.1:443 -CAfile /certs/ca.crt -verify_return_error </dev/null"]
+      interval: 1s
+      timeout: 3s
+      retries: 20
 
   integration:
     build: tests
     networks: [default, offline]
-    depends_on: [api, qdrant, embeddings, chat, storage-only]
+    volumes:
+      - certs:/certs:ro
+    depends_on:
+      downloads:
+        condition: service_healthy
+      qdrant:
+        condition: service_started
+      embeddings:
+        condition: service_started
+      chat:
+        condition: service_started
+
+volumes:
+  certs:
+    driver_opts:
+      type: tmpfs
+      device: tmpfs
+      o: size=1m
 
 networks:
   default:

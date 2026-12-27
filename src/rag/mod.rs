@@ -1,5 +1,6 @@
 mod index;
 mod inference;
+mod scoped;
 mod vectors;
 
 use axum::{Json, Router, extract::State, routing::post};
@@ -26,6 +27,7 @@ pub struct Rag {
 pub fn routes() -> Router<Shared> {
     Router::new()
         .route("/search", post(search))
+        .route("/search/scoped", post(scoped::search))
         .route("/chat", post(chat))
 }
 
@@ -81,25 +83,39 @@ async fn versions(pool: &PgPool, user: Uuid, file: Option<Uuid>) -> Result<Vec<U
     .await?)
 }
 
-async fn retrieve(state: &Shared, user: Uuid, query: &Query) -> Result<Vec<Hit>> {
-    let rag = state.rag()?;
-    let limit = query.limit.unwrap_or(5);
-    if !(1..=20).contains(&limit) || query.query.trim().is_empty() || query.query.len() > 4096 {
+fn validate(query: &str, limit: usize) -> Result<()> {
+    if !(1..=20).contains(&limit) || query.trim().is_empty() || query.len() > 4096 {
         return Err(Error::Invalid(
             "expected a question of 1-4096 bytes and limit 1-20",
         ));
     }
+    Ok(())
+}
+
+async fn rank(
+    rag: &Rag,
+    query: &str,
+    allowed: &[Uuid],
+    limit: usize,
+) -> Result<(Vec<Uuid>, Vec<f32>)> {
+    let vector = rag.embed(&[query]).await.map_err(Error::Provider)?;
+    let points = rag
+        .vectors
+        .query(&vector[0], allowed, limit)
+        .await
+        .map_err(Error::Provider)?;
+    Ok(points.into_iter().map(|p| (p.id, p.score)).unzip())
+}
+
+async fn retrieve(state: &Shared, user: Uuid, query: &Query) -> Result<Vec<Hit>> {
+    let rag = state.rag()?;
+    let limit = query.limit.unwrap_or(5);
+    validate(&query.query, limit)?;
     let allowed = versions(&state.pool, user, query.file_id).await?;
     if allowed.is_empty() {
         return Ok(Vec::new());
     }
-    let vector = rag.embed(&[&query.query]).await.map_err(Error::Provider)?;
-    let points = rag
-        .vectors
-        .query(&vector[0], &allowed, limit)
-        .await
-        .map_err(Error::Provider)?;
-    let (ids, scores): (Vec<_>, Vec<_>) = points.into_iter().map(|p| (p.id, p.score)).unzip();
+    let (ids, scores) = rank(rag, &query.query, &allowed, limit).await?;
     // The vector service never authorizes reads. Materialize text only after
     // checking the current ACL and generation, including after a slow query.
     Ok(sqlx::query_as(

@@ -77,7 +77,7 @@ impl IntoResponse for ServiceError {
             Database(_) | Io(_) | Internal(_) => StatusCode::INTERNAL_SERVER_ERROR,
         };
         let message = if status.is_server_error() && !matches!(self, AiDisabled) {
-            eprintln!("request failed: {self}");
+            eprintln!("request failed: {status}");
             status
                 .canonical_reason()
                 .unwrap_or("server error")

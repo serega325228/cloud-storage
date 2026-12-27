@@ -169,7 +169,7 @@ async fn issue(
 }
 
 // A disconnected client must not free a slot while its Argon2 job is still running.
-async fn password_job<T: Send + 'static>(
+pub(crate) async fn password_job<T: Send + 'static>(
     state: &Shared,
     job: impl FnOnce() -> anyhow::Result<T> + Send + 'static,
 ) -> Result<T> {
@@ -187,7 +187,7 @@ async fn password_job<T: Send + 'static>(
     Ok(result)
 }
 
-fn password_hash(password: &str) -> anyhow::Result<String> {
+pub(crate) fn password_hash(password: &str) -> anyhow::Result<String> {
     let salt = SaltString::generate(&mut OsRng);
     Ok(Argon2::default()
         .hash_password(password.as_bytes(), &salt)?

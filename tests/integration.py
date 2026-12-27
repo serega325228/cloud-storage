@@ -10,6 +10,9 @@ from io import BytesIO
 from threading import Barrier
 from zipfile import ZipFile
 
+import copies
+import links
+import scoped
 import psycopg2
 from docx import Document
 from PIL import Image, ImageDraw, ImageFont
@@ -69,8 +72,7 @@ class Client:
             response = connection.getresponse()
             expected = (status,) if isinstance(status, int) else status
             assert response.status in expected, (
-                f"{method} {path}: expected {expected}, got {response.status}: "
-                f"{response.read(512)!r}"
+                 f"{method} {path}: expected {expected}, got {response.status}"
             )
             return response.headers, response.read()
         finally:
@@ -415,9 +417,84 @@ def check_index_edges(owner):
     print("Batched embeddings and extraction error handling passed")
 
 
+def check_preview_and_moves(owner, reader, grantee):
+    def folder(name, parent=None):
+        return owner.post("/folders", 201, name=name, parent_id=parent)["id"]
+
+    source, target = folder("source"), folder("target")
+    nested = folder("nested", source)
+    foreign = reader.post("/folders", 201, name="foreign")["id"]
+    owner.post(f"/nodes/{target}/shares", username=grantee["username"])
+    samples = [b"<script>not a page</script>", b"x" * 262143 + "世界".encode(), b"", b"\xff\xfe"]
+    files = []
+    for i, data in enumerate(samples):
+        item = owner.post("/files", 201, parent_id=source, name=f"{i}.html", size=len(data))["id"]
+        files.append(item)
+        path = f"/files/{item}/content"
+        if data:
+            chunk(owner, path, 0, data[:1])
+            owner.request("GET", path, status=409, Range="bytes=0-262143")
+            chunk(owner, path, 1, data[1:])
+        headers, full = owner.request("GET", path)
+        assert full == data and int(headers["Content-Length"]) == len(data)
+        owner.request("PATCH", f"/nodes/{item}", {"parent_id": target})
+        headers, part = reader.request(
+            "GET", path, status=206 if data else 416, Range="bytes=0-262143"
+        )
+        if not data:
+            assert headers["Content-Range"] == "bytes */0"
+            continue
+        assert part == data[:262144] and int(headers["Content-Length"]) == len(part)
+        assert headers["Content-Range"] == f"bytes 0-{len(part) - 1}/{len(data)}"
+        assert headers["Content-Type"] == "application/octet-stream"
+        assert headers["Content-Disposition"].startswith("attachment;")
+        assert headers["X-Content-Type-Options"] == "nosniff"
+        assert headers["Cache-Control"] == "private, no-store"
+
+    def move(item, parent, status=200):
+        owner.request("PATCH", f"/nodes/{item}", {"parent_id": parent}, status=status)
+
+    move(nested, target)
+    duplicate = folder("nested", source)
+    move(duplicate, target, 409)
+    move(duplicate, files[0], 404)
+    move(duplicate, foreign, 404)
+    assert children(owner, source) == {duplicate}
+    assert children(reader, target) == {nested, *files}
+    reader.request("PATCH", f"/nodes/{nested}", {"parent_id": foreign}, status=404)
+    move(target, nested, 409)
+    owner.post(f"/nodes/{files[0]}/shares", username=grantee["username"])
+    for item in (nested, files[0]):
+        move(item, None)
+        assert item in children(owner) and item not in children(reader, target)
+    reader.request("GET", f"/nodes/{nested}", status=404)
+    assert reader.request("GET", f"/files/{files[0]}/content")[1] == samples[0]
+    owner.request("DELETE", f"/nodes/{target}/shares/{grantee['user_id']}", status=204)
+    reader.request("GET", f"/files/{files[1]}/content", status=404, Range="bytes=0-262143")
+    barrier = Barrier(2)
+
+    def race(pair):
+        a, b = pair
+        barrier.wait(timeout=5)
+        return json.loads(
+            owner.request("PATCH", f"/nodes/{a}", {"parent_id": b}, status=(200, 409))[1]
+        )
+
+    with ThreadPoolExecutor(2) as pool:
+        results = list(pool.map(race, [(source, target), (target, source)]))
+    assert sum("error" in result for result in results) == 1
+    assert len({source, target} & children(owner)) == 1
+
+
 def check_storage_only():
     guest = Client(host="storage-only")
     client, _, _ = register(guest, "offline-" + secrets.token_hex(6))
+    name = "reader-" + secrets.token_hex(6)
+    reader, reader_id, _ = register(guest, name)
+    grantee = {"username": name, "user_id": reader_id}
+    check_preview_and_moves(client, reader, grantee)
+    copies.check_copies(client, reader, grantee, chunk)
+    links.check_links(client, reader, grantee, chunk)
     assert client.get("/files/index-method?name=image.png")["index_method"] is None
     data = b"Store without AI"
     fields = {"name": "offline.txt", "size": len(data)}
@@ -427,6 +504,7 @@ def check_storage_only():
     chunk(client, path, 0, data)
     assert client.request("GET", path)[1] == data
     client.request("POST", f"/files/{node['id']}/index", status=503)
+    scoped.check_disabled(client, node["id"])
     for endpoint in ("/search", "/chat"):
         client.request("POST", endpoint, {"query": QUERY}, status=503)
     with psycopg2.connect(host="offline-db", dbname="integration", user="postgres",
@@ -514,6 +592,7 @@ def check_sharing(owner, reader, owner_name, grantee, root, nested, shared):
 
 
 def main():
+    scoped.start_vector_proxy()
     wait_for_services()
     guest = Client()
     guest.request("GET", "/nodes", status=401)
@@ -549,6 +628,13 @@ def main():
         owner.request("DELETE", f"/nodes/{node_id}", status=UPDATED)
         owner.request("GET", f"/nodes/{node_id}", status=404)
     print("Direct and inherited access, revocation, search and chat passed")
+    scoped.check_scoped(guest, owner, reader, grantee, chunk, wait_ready)
+    copies.check_copies(owner, reader, grantee, chunk, wait_ready)
+    links.check_links(owner, reader, grantee, chunk)
+    with open("/certs/status.log", encoding="ascii") as log:
+        records = log.read().splitlines()
+        assert {"401", "404", "206", "200"} <= set(records)
+        assert all(len(line) == 3 and line.isdigit() for line in records)
     check_rate_limit(guest)
     print("Rate limiting passed")
 
