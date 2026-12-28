@@ -15,6 +15,7 @@ class ChatProxy(BaseHTTPRequestHandler):
 
     last = None
     gate = None
+    fail = False
 
     def log_message(self, *args):
         pass
@@ -22,6 +23,9 @@ class ChatProxy(BaseHTTPRequestHandler):
     def do_POST(self):
         body = self.rfile.read(int(self.headers["Content-Length"]))
         ChatProxy.last = json.loads(body)
+        if self.fail:
+            self.send_error(503, "private-chat-provider-detail")
+            return
         connection = HTTPConnection("chat", 8080, timeout=115)
         try:
             connection.request("POST", self.path, body, {
@@ -50,7 +54,7 @@ def start_chat_proxy():
 
 
 def check_disabled(client):
-    client.request("POST", PATH, {"query": QUERY}, status=503)
+    assert client.post(PATH, 503, query=QUERY)["code"] == "ai_disabled"
 
 
 def content(message):
@@ -88,6 +92,13 @@ def check_chat(guest, owner, reader, grantee, chunk, wait_ready):
     error = reader.post(PATH, 400, query="\x01" * 2048)
     assert error == {"error": "question exceeds chat context"}
     assert complete(reader) == []
+    ChatProxy.fail = True
+    try:
+        assert reader.post(PATH, 502, query=QUERY) == {
+            "code": "provider_unavailable", "error": "Bad Gateway",
+        }
+    finally:
+        ChatProxy.fail = False
 
     def upload(name, text):
         data = text.encode()
@@ -150,8 +161,8 @@ def check_chat(guest, owner, reader, grantee, chunk, wait_ready):
         finally:
             ChatProxy.gate = None
             release.set()
-        assert request.result() == {"error": "not found"}
-    reader.request("POST", PATH, {"query": QUERY, "file_id": b}, status=404)
+        assert request.result() == {"error": "not found", "code": "scope_unavailable"}
+    assert reader.post(PATH, 404, query=QUERY, file_id=b)["code"] == "scope_unavailable"
     for file_id in (a, b):
         owner.request("DELETE", f"/nodes/{file_id}", status=204)
     print("Chat evidence order, context limits, history and concurrent revocation passed")

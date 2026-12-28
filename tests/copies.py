@@ -101,12 +101,11 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
         return {n['name']: n for n in reader.get('/nodes?parent_id=' + parent)}
 
     def check_copy_metadata(node, total):
-        for view in (node, reader.get('/nodes/' + node['id'])):
-            assert view['owner_id'] == grantee['user_id']
-            assert view['owner_username'] == grantee['username']
-            assert view['folder_size_bytes'] == total
-            if total is not None:
-                assert view['size'] is None
+        assert node == reader.get('/nodes/' + node['id'])
+        assert node['owner_id'] == grantee['user_id']
+        assert node['owner_username'] == grantee['username']
+        assert node['folder_size_bytes'] == total
+        assert (node['size'] is None) == (total is not None)
 
     root = folder(owner, 'bundle')
     nested = folder(owner, 'level', root)
@@ -259,7 +258,8 @@ def check_copies(owner, reader, grantee, chunk, wait_ready=None):
     total = 2 * len(text) + len(b'bad')
     check_copy_metadata(listed['deep'], total)
     check_copy_metadata(listed['copy.txt'], None)
-    assert owner.get('/nodes/' + plain_root)['owner_username'] == grantee['username']
+    assert owner.get('/nodes/' + plain_root) == listed['deep']
+    assert owner.get('/nodes?parent_id=' + plain_root) == reader.get('/nodes?parent_id=' + plain_root)
     ancestor = plain_root
     for _ in range(62):
         ancestor = children(ancestor)['sub']['id']

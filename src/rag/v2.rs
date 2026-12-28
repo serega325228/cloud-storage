@@ -277,7 +277,7 @@ pub(super) async fn search(
     State(state): State<Shared>,
     user: User,
     Json(input): Json<Input>,
-) -> Result<Json<Page>> {
+) -> Result<Json<Page>, crate::error::RetrievalError> {
     let mut search = Retrieval::new(
         &state,
         user.id,

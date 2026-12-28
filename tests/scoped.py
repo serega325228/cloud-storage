@@ -21,6 +21,7 @@ class VectorProxy(BaseHTTPRequestHandler):
 
     gate = None
     clone_gate = None
+    fail_query = False
     calls = None
 
     @classmethod
@@ -34,6 +35,9 @@ class VectorProxy(BaseHTTPRequestHandler):
 
     def forward(self):
         body = self.rfile.read(int(self.headers.get("Content-Length", 0)))
+        if self.fail_query and self.path.endswith("/points/query"):
+            self.send_error(503, "private-vector-provider-detail")
+            return
         if (calls := self.calls) is not None:
             calls.append((self.command, self.path, body))
         gate = self.clone_gate
@@ -90,8 +94,7 @@ def race(reader, roots, mutate, status=200, *, path=PATH, **fields):
 
 def check_disabled(client, file_id):
     client.request("POST", PATH, {"query": QUERY, "node_ids": [file_id]}, status=503)
-    client.request("POST", V2, {"query": QUERY, "node_ids": [file_id]}, status=503)
-    client.request("POST", "/v2/chat", {"query": QUERY, "file_id": file_id}, status=503)
+    assert client.post(V2, 503, query=QUERY, node_ids=[file_id])["code"] == "ai_disabled"
 
 
 def check_expansion(owner, root):
@@ -241,7 +244,9 @@ def _invalid_searches(guest, reader, root, file_id):
         reader.request("POST", V2, {"query": QUERY, **fields}, status=(400, 422))
     reader.request("POST", V2, {"query": "a" * 65536}, status=413)
     for fields in [{"node_ids": [root, str(uuid4())]}, {"file_id": root}]:
-        reader.request("POST", V2, {"query": QUERY, **fields}, status=404)
+        assert reader.post(V2, 404, query=QUERY, **fields) == {
+            "code": "scope_unavailable", "error": "not found",
+        }
 
 
 def _check_cursors(owner, reader, root, nested, long, other, grantee, wait_ready):
@@ -272,7 +277,7 @@ def _check_cursors(owner, reader, root, nested, long, other, grantee, wait_ready
             WHERE id = %s
         """, (expired["cursor"],))
         assert cursor.rowcount == 1
-    reader.request("POST", V2, expired, status=409)
+    assert reader.post(V2, 409, **expired)["code"] == "search_restart"
 
     # Replacing a generation matters even if the bytes and file ID stay identical.
     pending = begin(node_ids=[root])
@@ -297,13 +302,13 @@ def _check_cursors(owner, reader, root, nested, long, other, grantee, wait_ready
         owner.request("DELETE", f"/nodes/{node}/shares/{grantee['user_id']}", status=204)
 
     revoke(root)
-    reader.request("POST", V2, explicit, status=404)
-    reader.request("POST", V2, global_page, status=409)
+    assert reader.post(V2, 404, **explicit)["code"] == "scope_unavailable"
+    assert reader.post(V2, 409, **global_page)["code"] == "search_restart"
     reader.request("POST", V2, {"query": QUERY, "file_id": long}, status=404)
     # The second page has already been scored when the final grant disappears.
     pending = begin(node_ids=[nested])
     assert race(reader, [nested], lambda: revoke(nested), 404, path=V2,
-                cursor=pending["cursor"]) == {"error": "not found"}
+                cursor=pending["cursor"]) == {"error": "not found", "code": "scope_unavailable"}
 
 
 def check_v2(guest, owner, reader, grantee, chunk, wait_ready):
@@ -334,6 +339,13 @@ def check_v2(guest, owner, reader, grantee, chunk, wait_ready):
         wait_ready(owner, file_id)
     owner.post(f"/nodes/{root}/shares", (200, 201), username=grantee["username"])
     _invalid_searches(guest, reader, root, long)
+    VectorProxy.fail_query = True
+    try:
+        assert reader.post(V2, 502, query=QUERY, file_id=long) == {
+            "code": "provider_unavailable", "error": "Bad Gateway",
+        }
+    finally:
+        VectorProxy.fail_query = False
 
     # Compare passages, not just ranks: a repeated page can still have fresh ranks.
     with psycopg2.connect(host="postgres", dbname="integration", user="postgres",

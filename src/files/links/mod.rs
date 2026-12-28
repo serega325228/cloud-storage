@@ -127,14 +127,11 @@ async fn create(
 ) -> Response {
     let response = match state.links.base.as_deref() {
         Some(base) => issue(&state, base, user, node, input).await.into_response(),
-        None => (
+        None => crate::error::coded_error(
             StatusCode::FORBIDDEN,
-            Json(serde_json::json!({
-                "code": "public_links_disabled",
-                "error": "Public link creation is disabled on this server",
-            })),
-        )
-            .into_response(),
+            "public_links_disabled",
+            "Public link creation is disabled on this server",
+        ),
     };
     let status = response.status();
     if !status.is_success() && state.links.should_log_rejection(Instant::now()) {

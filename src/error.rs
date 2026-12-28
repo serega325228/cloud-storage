@@ -52,6 +52,47 @@ impl From<TusError> for ServiceError {
     }
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct ErrorCode(pub &'static str);
+
+pub(crate) fn coded_error(status: StatusCode, code: &'static str, message: &str) -> Response {
+    (
+        status,
+        axum::Extension(ErrorCode(code)),
+        Json(json!({"error": message, "code": code})),
+    )
+        .into_response()
+}
+
+// Only v2 retrieval handlers give a missing resource or conflict these meanings.
+pub(crate) struct RetrievalError(ServiceError);
+
+impl From<ServiceError> for RetrievalError {
+    fn from(error: ServiceError) -> Self {
+        Self(error)
+    }
+}
+
+impl IntoResponse for RetrievalError {
+    fn into_response(self) -> Response {
+        use ServiceError::*;
+        let (status, code) = match &self.0 {
+            NotFound => (StatusCode::NOT_FOUND, "scope_unavailable"),
+            Conflict(_) => (StatusCode::CONFLICT, "search_restart"),
+            AiDisabled => (StatusCode::SERVICE_UNAVAILABLE, "ai_disabled"),
+            Provider(_) => {
+                return coded_error(
+                    StatusCode::BAD_GATEWAY,
+                    "provider_unavailable",
+                    "Bad Gateway",
+                );
+            }
+            _ => return self.0.into_response(),
+        };
+        coded_error(status, code, &self.0.to_string())
+    }
+}
+
 impl IntoResponse for ServiceError {
     fn into_response(self) -> Response {
         use ServiceError::*;

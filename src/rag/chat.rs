@@ -40,7 +40,7 @@ pub(super) async fn chat(
     State(state): State<Shared>,
     user: User,
     Json(input): Json<Chat>,
-) -> Result<Json<Reply>> {
+) -> Result<Json<Reply>, crate::error::RetrievalError> {
     let rag = state.rag()?;
     let history: Vec<_> = input
         .history
@@ -66,7 +66,10 @@ pub(super) async fn chat(
     let context_limited = 'pages: loop {
         let (page, more) = retrieval.page(&state).await?;
         for hit in page {
-            if !budget.include(&hit, sources.is_empty())? {
+            if !budget
+                .include(&hit, sources.is_empty())
+                .map_err(Error::Internal)?
+            {
                 break 'pages true;
             }
             sources.push(hit);

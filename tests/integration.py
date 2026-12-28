@@ -74,7 +74,7 @@ class Client:
             response = connection.getresponse()
             expected = (status,) if isinstance(status, int) else status
             assert response.status in expected, (
-                 f"{method} {path}: expected {expected}, got {response.status}"
+                f"{method}: expected {expected}, got {response.status}"
             )
             return response.headers, response.read()
         finally:
@@ -129,6 +129,17 @@ def check_registration(guest):
     guest.request("POST", "/auth/login", {"username": name, "password": "界" * 20}, status=401)
 
 
+def restart(saved, identity):
+    # No bearer credential or cookie survives the native process.
+    headers, raw = Client().request("POST", "/auth/refresh", {"refresh_token": saved})
+    assert "no-store" in headers["Cache-Control"] and "Set-Cookie" not in headers
+    restored = json.loads(raw)
+    assert all(restored[key] == value for key, value in identity.items())
+    assert restored["refresh_token"] and restored["refresh_token"] != saved
+    assert Client(restored["access_token"]).get("/nodes") is not None
+    return restored
+
+
 def check_tokens(guest, owner, reader, credentials):
     current, = owner.get("/auth/sessions")
     assert current["current"]
@@ -143,8 +154,9 @@ def check_tokens(guest, owner, reader, credentials):
     Client(device["refresh_token"]).request("GET", "/nodes", status=401)
     guest.request("POST", "/auth/refresh", {"refresh_token": token}, status=401)
 
-    first = guest.post("/auth/refresh", refresh_token=device["refresh_token"])
-    second = guest.post("/auth/refresh", refresh_token=first["refresh_token"])
+    identity = {key: device[key] for key in ("username", "user_id", "session_id")}
+    first = restart(device["refresh_token"], identity)
+    second = restart(first["refresh_token"], identity)
     assert second["session_id"] == first["session_id"] == device["session_id"]
     assert len({pair["refresh_token"] for pair in (device, first, second)}) == 3
     assert len({pair["access_token"] for pair in (device, first, second)}) == 3
@@ -162,6 +174,12 @@ def check_tokens(guest, owner, reader, credentials):
     owner.request("DELETE", "/auth/sessions/" + device["session_id"], status=204)
     Client(device["access_token"]).request("GET", "/nodes", status=401)
     guest.request("POST", "/auth/refresh", {"refresh_token": device["refresh_token"]}, status=401)
+
+    pair = guest.post("/auth/login", **credentials)
+    restored = restart(pair["refresh_token"], {**identity, "session_id": pair["session_id"]})
+    Client(restored["access_token"]).request("POST", "/auth/logout", status=204)
+    guest.request("POST", "/auth/refresh", {"refresh_token": restored["refresh_token"]}, status=401)
+    assert owner.get("/auth/sessions") == [current]
 
     pair = guest.post("/auth/login", **credentials)
     barrier = Barrier(2)
@@ -243,7 +261,8 @@ def check_view(client, node, parent, username, total):
     path = f"/nodes?parent_id={parent}" if parent else "/nodes"
     row, = [item for item in client.get(path) if item["id"] == node]
     assert row == client.get(f"/nodes/{node}")
-    assert row["owner_username"] == username and row["folder_size_bytes"] == total
+    assert row["owner_username"] and row["owner_username"] == username
+    assert row["folder_size_bytes"] == total
     assert (row["size"] is None) == (total is not None)
     return row
 
@@ -251,6 +270,7 @@ def check_view(client, node, parent, username, total):
 def check_folder_sizes(owner, reader, username, grantee, root, nested):
     check_view(owner, nested, root, username, 0)
     check_view(owner, root, None, username, 0)
+    check_folder_transfer(owner, reader, username, grantee, root, nested)
     leaf = owner.post("/folders", 201, name="leaf", parent_id=nested)["id"]
     empty = owner.post("/files", 201, name="empty", size=0, parent_id=leaf)["id"]
     check_view(owner, root, None, username, 0)
@@ -302,6 +322,61 @@ def check_folder_sizes(owner, reader, username, grantee, root, nested):
     reader.request("DELETE", f"/nodes/{mine}", status=204)
     for item in (empty, leaf):
         owner.request("DELETE", f"/nodes/{item}", status=204)
+
+
+def check_folder_transfer(owner, reader, username, grantee, root, nested):
+    def create(parent, name, size):
+        return owner.post("/files", 201, parent_id=parent, name=name, size=size)["id"]
+
+    name = "同名.txt"
+    empty = owner.post("/folders", 201, name="Empty", parent_id=nested)["id"]
+    owner.request("POST", "/folders", {"name": "Empty", "parent_id": nested}, status=409)
+    owner.request("POST", "/folders", {"name": "bad/path", "parent_id": root}, status=400)
+    direct, deep = create(root, name, 3), create(nested, name, 7)
+    zero, partial = create(nested, "zero", 0), create(root, "unfinished", 1024)
+    path = f"/files/{deep}/content"
+    chunk(owner, f"/files/{direct}/content", 0, b"abc")
+    chunk(owner, path, 0, b"12")
+    chunk(owner, f"/files/{partial}/content", 0, b"paused")
+    check_view(owner, root, None, username, 3)
+    check_offset(owner, path, 2, 7)
+    chunk(owner, path, 2, b"34567")
+    check_view(owner, root, None, username, 10)
+    owner.post(f"/nodes/{root}/shares", username=grantee["username"])
+    check_view(reader, root, None, username, 10)
+    check_view(reader, nested, root, username, 7)
+    check_view(reader, empty, nested, username, 0)
+
+    def export(client, folder):
+        result = {}
+        for node in client.get(f"/nodes?parent_id={folder}"):
+            if node["kind"] == "folder":
+                result[node["name"]] = export(client, node["id"])
+            elif node["complete"]:
+                body = client.request("GET", f"/files/{node['id']}/content")[1]
+                assert len(body) == node["size"]
+                result[node["name"]] = body
+        return result
+
+    tree = {name: b"abc", "nested": {"Empty": {}, name: b"1234567", "zero": b""}}
+    assert export(reader, root) == tree
+    assert reader.request("GET", path, status=206, Range="bytes=0-1")[1] == b"12"
+    owner.request("DELETE", f"/nodes/{root}/shares/{grantee['user_id']}", status=204)
+    reader.request("GET", path, status=404, Range="bytes=2-")
+    reader.request("HEAD", path, status=404)
+    reader.request("GET", f"/nodes?parent_id={nested}", status=404)
+    assert export(owner, root) == tree
+    check_offset(owner, f"/files/{partial}/content", 6, 1024)
+    owner.request("PATCH", f"/nodes/{root}", {"parent_id": empty}, status=409)
+    owner.request("PATCH", f"/nodes/{nested}", {"parent_id": None})
+    check_view(owner, root, None, username, 3)
+    check_view(owner, nested, None, username, 7)
+    assert export(owner, nested) == tree["nested"]
+    owner.request("PATCH", f"/nodes/{nested}", {"parent_id": root})
+    owner.request("DELETE", f"/nodes/{nested}", status=409)
+    for item in (partial, direct, deep, zero, empty):
+        owner.request("DELETE", f"/nodes/{item}", status=204)
+    check_view(owner, root, None, username, 0)
 
 
 def check_offset(owner, path, offset, length):
@@ -579,9 +654,43 @@ def check_preview_and_moves(owner, reader, grantee):
     assert len({source, target} & children(owner)) == 1
 
 
+def check_capabilities(client, enabled, prefix=""):
+    headers, body = client.request("GET", prefix + "/capabilities")
+    assert "no-store" in headers["Cache-Control"]
+    assert json.loads(body) == {
+        "search_v2": True, "chat_v2": True, "node_metadata": True, "ai_enabled": enabled,
+    }
+    missing = client.post(prefix + "/unmatched-private-probe", 404, query=QUERY)
+    assert missing["code"] == "route_not_found"
+
+
+def check_private_proxy(reader, root, nested, file_id, owner_name, size):
+    proxy = Client(reader.token, "downloads")
+    check_capabilities(proxy, True, "/private")
+    for path in ("/nodes", f"/nodes?parent_id={root}", f"/nodes?parent_id={nested}",
+                 f"/nodes/{root}", f"/nodes/{nested}", f"/nodes/{file_id}"):
+        headers, body = proxy.request("GET", "/private" + path)
+        assert "no-store" in headers["Cache-Control"]
+        assert json.loads(body) == reader.get(path)
+    check_view(reader, root, None, owner_name, size)
+    check_view(reader, nested, root, owner_name, size)
+    check_view(reader, file_id, nested, owner_name, None)
+    for client, prefix in ((reader, ""), (proxy, "/private")):
+        for route, key in (("/v2/search", "hits"), ("/v2/chat", "sources")):
+            headers, raw = client.request("POST", prefix + route, {"query": QUERY, "source_limit": 5})
+            assert headers["Content-Type"].startswith("application/json")
+            result = json.loads(raw)
+            assert {hit["file_id"] for hit in result[key]} == {file_id}
+            if key == "sources":
+                assert result["answer"].strip()
+            error = client.post(prefix + route, 404, query=QUERY, file_id=root)
+            assert error["code"] == "scope_unavailable"
+
+
 def check_storage_only():
     guest = Client(host="storage-only")
     client, _, _ = register(guest, "offline-" + secrets.token_hex(6))
+    check_capabilities(client, False)
     name = "reader-" + secrets.token_hex(6)
     reader, reader_id, _ = register(guest, name)
     grantee = {"username": name, "user_id": reader_id}
@@ -667,6 +776,7 @@ def check_sharing(owner, reader, owner_name, grantee, root, nested, shared):
         if target == file_id:
             reader.request("GET", f"/nodes?parent_id={nested}", status=DENIED)
         else:
+            check_private_proxy(reader, root, nested, file_id, owner_name, len(data))
             assert children(reader, root) == {nested}
             assert children(reader, nested) == {file_id}
             reader.request("POST", "/folders", {"name": "new", "parent_id": root}, status=DENIED)
@@ -691,11 +801,13 @@ def main():
     wait_for_services()
     guest = Client()
     guest.request("GET", "/nodes", status=401)
+    guest.request("GET", "/capabilities", status=401)
     suffix = secrets.token_hex(5)
     owner_name, reader_name = "a" + suffix, "b" + suffix
     owner, owner_id, credentials = register(guest, owner_name)
     reader, reader_id, _ = register(guest, reader_name)
     assert owner_id != reader_id
+    check_capabilities(owner, True)
     check_tokens(guest, owner, reader, credentials)
     check_expiry(guest, owner, credentials)
     check_browser(guest, credentials)
